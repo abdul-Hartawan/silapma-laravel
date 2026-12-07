@@ -69,12 +69,15 @@ class MahasiswaAiController extends Controller
             ? (string) $data['session_key']
             : (string) Str::uuid();
 
-        // Ambil SELURUH riwayat pesan sesi milik mahasiswa ini tanpa pemotongan
+        // Ambil maksimal 6 pesan terakhir (3 pasang tanya-jawab) sebagai konteks percakapan
         $history = AiChatMessage::query()
             ->where('id_mhs', $student->id_mhs)
             ->where('session_key', $sessionKey)
-            ->orderBy('id')
-            ->get();
+            ->orderByDesc('id')
+            ->limit(6)
+            ->get()
+            ->reverse()
+            ->values();
 
         $aiResult = $gemini->generateReply($student, $history, $cleanMessage);
 

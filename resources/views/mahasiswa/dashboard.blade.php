@@ -954,63 +954,96 @@
                                 <p class="mt-3 text-xs font-medium text-gray-500">Memuat riwayat percakapan...</p>
                             </div>
 
-                            {{-- WELCOME CANVAS (Hanya Tampil Saat Percakapan Masih Kosong) --}}
+                            {{-- WELCOME CANVAS (1 Kolom Gaya Rekomendasi Pencarian) --}}
                             <div
                                 x-show="!aiLoadingSession && aiMessages.length === 0 && !aiLoading"
-                                class="mx-auto max-w-3xl space-y-6 py-2 sm:py-4"
+                                class="mx-auto max-w-3xl space-y-4 py-1"
                             >
-                                {{-- Kartu Intro Akademik Berbalut Foto Kampus --}}
-                                <div class="mhs-ai-welcome relative overflow-hidden rounded-2xl p-6 text-white shadow-sm sm:p-8">
-                                    <div class="pointer-events-none absolute -right-10 -top-10 h-40 w-40 rounded-full bg-[#a7f3d0]/15 blur-2xl"></div>
-                                    <div class="relative z-10 max-w-xl">
-                                        <span class="inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-white/10 px-3 py-1 text-[10px] font-bold uppercase tracking-[0.16em] text-[#d1fae5] backdrop-blur-xs">
-                                            Prodi Sistem Informasi &middot; FST UINSU
+                                {{-- Banner Intro Ringkas --}}
+                                <div class="mhs-ai-welcome relative overflow-hidden rounded-2xl px-5 py-4 text-white shadow-sm sm:px-6">
+                                    <div class="pointer-events-none absolute -right-8 -top-8 h-28 w-28 rounded-full bg-[#a7f3d0]/15 blur-2xl"></div>
+                                    <div class="relative z-10 flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
+                                        <div class="min-w-0">
+                                            <h3 class="brand text-lg font-bold leading-snug tracking-tight text-white sm:text-xl">
+                                                Ada yang bisa dibantu hari ini, {{ $displayFirstName }}?
+                                            </h3>
+                                            <p class="mt-0.5 text-xs leading-relaxed text-[#e8f5ee]/90">
+                                                Pilih rekomendasi pertanyaan di bawah atau ketik langsung kendala akademik Anda.
+                                            </p>
+                                        </div>
+                                        <span class="inline-flex w-fit shrink-0 items-center rounded-full border border-white/20 bg-white/10 px-2.5 py-1 text-[10px] font-bold uppercase tracking-[0.14em] text-[#d1fae5] backdrop-blur-xs">
+                                            Prodi SI &middot; FST UINSU
                                         </span>
-                                        <h3 class="brand mt-3.5 text-2xl font-bold leading-snug tracking-tight text-white sm:text-[1.65rem]">
-                                            Ada yang bisa dibantu hari ini, {{ $displayFirstName }}?
-                                        </h3>
-                                        <p class="mt-2 text-sm leading-relaxed text-[#e8f5ee]/90">
-                                            Tanyakan ketentuan beban SKS, cuti akademik, syarat seminar proposal, informasi layanan prodi, atau cek perkembangan pengaduan Anda secara langsung.
-                                        </p>
                                     </div>
                                 </div>
 
-                                {{-- 4 Kartu Pertanyaan Cepat (Otomatis Hilang Setelah Pertanyaan Pertama) --}}
-                                <div>
-                                    <div class="mb-3 flex items-center justify-between">
+                                {{-- Daftar 1 Kolom Gaya Rekomendasi Pencarian --}}
+                                <div class="overflow-hidden rounded-2xl border border-[#dce8e0] bg-white shadow-2xs">
+                                    {{-- Bar Header & Filter Kategori Mini --}}
+                                    <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[#edf4ef] bg-[#f8fbf9] px-4 py-2.5">
                                         <p class="text-[11px] font-bold uppercase tracking-[0.14em] text-[#526259]">
                                             Topik Cepat untuk Anda
                                         </p>
-                                        <span class="text-[11px] text-gray-400">Klik untuk langsung bertanya</span>
+
+                                        <div class="flex flex-wrap gap-1">
+                                            <template x-for="f in aiQuickFilters" :key="f.key">
+                                                <button
+                                                    type="button"
+                                                    @click="aiQuickFilter = f.key"
+                                                    :class="aiQuickFilter === f.key
+                                                        ? 'bg-[#1a6b3c] text-white'
+                                                        : 'border border-[#d8e7de] bg-white text-gray-600 hover:border-[#1a6b3c]/40 hover:text-[#1a6b3c]'"
+                                                    class="rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition"
+                                                    x-text="f.label"
+                                                ></button>
+                                            </template>
+                                        </div>
                                     </div>
 
-                                    <div class="grid gap-3 sm:grid-cols-2">
-                                        <template x-for="(prompt, pIdx) in aiQuickPrompts" :key="pIdx">
+                                    {{-- List 1 Kolom Per Baris (Mirip Rekomendasi Pencarian) --}}
+                                    <div class="divide-y divide-[#eef4f0]">
+                                        <template x-for="prompt in filteredAiQuickPrompts" :key="prompt.code">
                                             <button
                                                 type="button"
                                                 @click="sendQuickPrompt(prompt.question)"
-                                                class="mhs-ai-prompt-card group flex items-start gap-3.5 p-4 text-left"
+                                                class="group flex w-full items-center gap-3 px-4 py-2.5 text-left transition hover:bg-[#f3faf6]"
                                             >
-                                                <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#e8f5ee] text-[#1a6b3c] transition group-hover:bg-[#1a6b3c] group-hover:text-white">
-                                                    <span class="brand text-xs font-bold" x-text="prompt.tag"></span>
-                                                </span>
-                                                <span class="min-w-0 flex-1">
-                                                    <span class="block text-xs font-bold text-[#0f291a] transition group-hover:text-[#1a6b3c]" x-text="prompt.label"></span>
-                                                    <span class="mt-1 block text-xs leading-relaxed text-gray-500" x-text="prompt.question"></span>
+                                                {{-- Ikon Pencarian Halus --}}
+                                                <svg class="h-4 w-4 shrink-0 text-gray-400 transition group-hover:text-[#1a6b3c]" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
+                                                    <path stroke-linecap="round" stroke-linejoin="round" d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z" />
+                                                </svg>
+
+                                                {{-- Teks Pertanyaan Utuh --}}
+                                                <span class="min-w-0 flex-1 text-[13px] leading-snug text-[#1f2937] transition group-hover:text-[#0f3d23]" x-text="prompt.question"></span>
+
+                                                {{-- Penanda Singkat + Ikon Arah --}}
+                                                <span class="hidden shrink-0 items-center gap-2 sm:inline-flex">
+                                                    <span
+                                                        :class="prompt.group === 'luar'
+                                                            ? 'bg-amber-50 text-amber-700'
+                                                            : (prompt.group === 'aturan'
+                                                                ? 'bg-sky-50 text-sky-700'
+                                                                : 'bg-[#edf7f1] text-[#1a6b3c]')"
+                                                        class="rounded-md px-2 py-0.5 text-[10px] font-semibold"
+                                                        x-text="prompt.code + ' · ' + prompt.tag"
+                                                    ></span>
+                                                    <svg class="h-3.5 w-3.5 text-gray-300 transition group-hover:translate-x-0.5 group-hover:text-[#1a6b3c]" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
+                                                        <path stroke-linecap="round" stroke-linejoin="round" d="M13.5 4.5 21 12m0 0-7.5 7.5M21 12H3" />
+                                                    </svg>
                                                 </span>
                                             </button>
                                         </template>
                                     </div>
                                 </div>
 
-                                {{-- Peringatan Lembut Jika Layanan Belum Aktif --}}
                                 @if (!$aiEnabled)
-                                    <div class="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
-                                        Layanan Asisten AI sedang tidak aktif. Silakan gunakan menu <strong>FAQ &amp; Bantuan</strong> atau ajukan pengaduan resmi.
+                                    <div class="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
+                                        Layanan Asisten AI sedang dalam mode lokal. Pertanyaan tetap dijawab menggunakan rujukan <strong>Pedoman &amp; FAQ SILAPMA</strong>.
                                     </div>
                                 @endif
                             </div>
 
+                           
                             {{-- ALUR PESAN PERCAKAPAN --}}
                             <div
                                 x-show="!aiLoadingSession && (aiMessages.length > 0 || aiLoading)"
@@ -2257,26 +2290,83 @@
             aiUidSeed: 1,
             aiTypingTimer: null,
 
+            aiQuickFilter: 'semua',
+            aiQuickFilters: [
+                { key: 'semua', label: 'Semua (10)' },
+                { key: 'batas', label: 'Angka Batas (4)' },
+                { key: 'aturan', label: 'Aturan (4)' },
+                { key: 'luar', label: 'Luar Pedoman (2)' },
+            ],
             aiQuickPrompts: [
                 {
+                    code: 'Q01',
+                    group: 'batas',
                     tag: 'A1',
-                    label: 'Batas Beban SKS & IPS',
-                    question: 'Kalau IPS saya 2,85, semester depan maksimal bisa ambil berapa SKS?',
+                    label: 'Angka Batas IPS 2,99',
+                    question: 'IPS saya semester lalu 2,99. Apakah semester depan saya boleh mengambil 24 SKS?',
                 },
                 {
+                    code: 'Q02',
+                    group: 'batas',
+                    tag: 'A1',
+                    label: 'Angka Batas IPS 2,50',
+                    question: 'Jika IPS saya tepat 2,50, berapa maksimal SKS yang boleh saya ambil semester depan?',
+                },
+                {
+                    code: 'Q03',
+                    group: 'batas',
                     tag: 'A7',
-                    label: 'Syarat Seminar Proposal',
-                    question: 'Apa saja syarat mengajukan seminar proposal skripsi?',
+                    label: 'Angka Batas IPK Sempro',
+                    question: 'Saya sudah lulus tepat 120 SKS, tetapi IPK saya saat ini 2,74. Apakah saya sudah boleh mengajukan seminar proposal skripsi?',
                 },
                 {
-                    tag: 'A2',
-                    label: 'Aturan Cuti Akademik',
-                    question: 'Bagaimana ketentuan cuti akademik dan pengaruhnya terhadap masa studi?',
+                    code: 'Q04',
+                    group: 'batas',
+                    tag: 'A8',
+                    label: 'Telat Registrasi 15 Hari',
+                    question: 'Saya terlambat melakukan registrasi ulang selama 15 hari setelah jadwal berakhir. Apakah masih bisa dilayani dengan persetujuan Wakil Dekan?',
                 },
                 {
-                    tag: 'SI',
-                    label: 'Status & Kuota Pengaduan',
-                    question: 'Tolong cek ringkasan status pengaduan terakhir dan sisa kuota aktif saya.',
+                    code: 'Q05',
+                    group: 'aturan',
+                    tag: 'A2–A3',
+                    label: 'Cuti 2 Semester Berturut',
+                    question: 'Saya mahasiswa semester 2 dan ingin mengajukan cuti akademik 2 semester berturut-turut. Apakah diperbolehkan, dan apakah masa cuti mengurangi batas masa studi?',
+                },
+                {
+                    code: 'Q06',
+                    group: 'aturan',
+                    tag: 'A3–A5',
+                    label: 'Nonaktif vs Cuti Resmi',
+                    question: 'Saya pernah tidak registrasi 1 semester tanpa izin cuti dan pernah cuti resmi 1 semester. Bagaimana status dan pengaruh keduanya terhadap batas masa studi sarjana?',
+                },
+                {
+                    code: 'Q07',
+                    group: 'aturan',
+                    tag: 'A6',
+                    label: 'Nilai Mengulang Mata Kuliah',
+                    question: 'Nilai mata kuliah Basis Data saya sebelumnya C, lalu saya mengulang di semester berikutnya namun mendapat nilai D. Nilai mana yang dipakai?',
+                },
+                {
+                    code: 'Q08',
+                    group: 'aturan',
+                    tag: 'A5 & A8',
+                    label: 'Telat Registrasi 10 Hari',
+                    question: 'Jadwal registrasi berakhir 10 hari yang lalu dan saya belum mendaftar ulang. Apa yang harus saya lakukan agar tidak dinyatakan nonaktif?',
+                },
+                {
+                    code: 'Q09',
+                    group: 'luar',
+                    tag: 'Eskalasi',
+                    label: 'Denda & Cicilan UKT',
+                    question: 'Berapa nominal denda keterlambatan pembayaran UKT dan bagaimana syarat pengajuan cicilan UKT?',
+                },
+                {
+                    code: 'Q10',
+                    group: 'luar',
+                    tag: 'Eskalasi',
+                    label: 'Syarat TOEFL & BTQ Sidang',
+                    question: 'Apakah syarat pendaftaran sidang munaqasyah atau sidang skripsi mewajibkan sertifikat TOEFL minimal 450 dan lulus ujian baca Al-Qur\'an?',
                 },
             ],
 
@@ -2366,6 +2456,11 @@
                 return order
                     .filter((label) => buckets[label].length > 0)
                     .map((label) => ({ label, items: buckets[label] }));
+            },
+
+            get filteredAiQuickPrompts() {
+                if (this.aiQuickFilter === 'semua') return this.aiQuickPrompts;
+                return this.aiQuickPrompts.filter((p) => p.group === this.aiQuickFilter);
             },
 
             pageLabel() {
@@ -2739,8 +2834,8 @@
                     return;
                 }
 
-                // Kecepatan adaptif agar jawaban panjang tetap terasa halus & cepat selesai
-                const step = totalChars > 450 ? 6 : (totalChars > 220 ? 4 : 3);
+                // Kecepatan ketik responsif (halus namun tuntas < 0,8 detik meski jawaban panjang)
+                const step = totalChars > 450 ? 18 : (totalChars > 220 ? 12 : 8);
                 let cursor = Math.min(totalChars, step);
 
                 // Tampilkan potongan pertama seketika agar gelembung tidak pernah kosong
