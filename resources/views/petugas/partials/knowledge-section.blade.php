@@ -1446,6 +1446,7 @@
 
         const PDFJS_CDN_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
         const PDFJS_WORKER_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+        const TESSERACT_CDN_URL = '[https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js](https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js)';
 
         return {
             items: itemsData,
@@ -1906,10 +1907,146 @@
                 };
             },
 
+            ensureTesseractLoaded() {
+                if (window.Tesseract) {
+                    return Promise.resolve(window.Tesseract);
+                }
+                if (window.__silapmaTesseractPromise) {
+                    return window.__silapmaTesseractPromise;
+                }
+
+                window.__silapmaTesseractPromise = new Promise((resolve) => {
+                    const script = document.createElement('script');
+                    script.src = TESSERACT_CDN_URL;
+                    script.async = true;
+
+                    const timer = setTimeout(() => resolve(null), 12000);
+                    script.onload = () => {
+                        clearTimeout(timer);
+                        resolve(window.Tesseract || null);
+                    };
+                    script.onerror = () => {
+                        clearTimeout(timer);
+                        window.__silapmaTesseractPromise = null;
+                        resolve(null);
+                    };
+
+                    document.head.appendChild(script);
+                });
+
+                return window.__silapmaTesseractPromise;
+            },
+
+            async runClientSideOcr(file, aiPages) {
+                const Tesseract = await this.ensureTesseractLoaded();
+                if (!Tesseract || typeof Tesseract.createWorker !== 'function') {
+                    console.warn('[SILAPMA OCR] Pustaka Tesseract.js gagal dimuat dari CDN.');
+                    return '';
+                }
+
+                const isPdf = file && (
+                    file.type === 'application/pdf'
+                    || (file.name || '').toLowerCase().endsWith('.pdf')
+                );
+                const isImage = file && (
+                    file.type.startsWith('image/')
+                    || /\.(jpe?g|png)$/i.test(file.name || '')
+                );
+
+                this.importStatusTitle = 'Menyiapkan OCR Lokal di Browser...';
+                this.importStatusText = 'Layanan Gemini AI sedang padat/mencapai batas kuota. Memuat mesin OCR lokal Bahasa Indonesia...';
+
+                let worker = null;
+                let pdf = null;
+
+                try {
+                    try {
+                        worker = await Tesseract.createWorker('ind');
+                    } catch (e) {
+                        console.warn('[SILAPMA OCR] Gagal memuat bahasa ind, beralih ke eng:', e);
+                        worker = await Tesseract.createWorker('eng');
+                    }
+
+                    const texts = [];
+
+                    if (isPdf) {
+                        const pdfjsLib = await this.ensurePdfJsLoaded();
+                        if (!pdfjsLib) {
+                            console.warn('[SILAPMA OCR] PDF.js tidak tersedia untuk merender halaman scan.');
+                            return '';
+                        }
+
+                        const buffer = await file.arrayBuffer();
+                        pdf = await pdfjsLib.getDocument({ data: buffer }).promise;
+                        const maxPages = Math.min(pdf.numPages || 0, 8);
+
+                        for (let p = 1; p <= maxPages; p++) {
+                            this.importStatusTitle = 'Membaca Halaman Scan via OCR Lokal (' + p + '/' + maxPages + ')...';
+                            this.importStatusText = 'Merender halaman ' + p + ' dalam resolusi tajam agar huruf & angka terbaca akurat...';
+
+                            const page = await pdf.getPage(p);
+                            const baseViewport = page.getViewport({ scale: 1 });
+                            // Resolusi tajam ~1500px khusus agar Tesseract membaca teks kecil dengan akurat
+                            const scale = Math.min(2.2, 1500 / Math.max(1, baseViewport.width));
+                            const viewport = page.getViewport({ scale });
+
+                            const canvas = document.createElement('canvas');
+                            canvas.width = Math.max(1, Math.round(viewport.width));
+                            canvas.height = Math.max(1, Math.round(viewport.height));
+
+                            const ctx = canvas.getContext('2d', { alpha: false });
+                            if (!ctx) continue;
+
+                            ctx.fillStyle = '#ffffff';
+                            ctx.fillRect(0, 0, canvas.width, canvas.height);
+                            await page.render({ canvasContext: ctx, viewport }).promise;
+
+                            if (typeof page.cleanup === 'function') {
+                                page.cleanup();
+                            }
+
+                            const res = await worker.recognize(canvas);
+                            const pageText = (res?.data?.text || '').trim();
+                            if (pageText !== '') {
+                                texts.push('[Halaman ' + p + ']\n' + pageText);
+                            }
+
+                            canvas.width = 0;
+                            canvas.height = 0;
+                        }
+                    } else if (isImage) {
+                        this.importStatusTitle = 'Membaca Teks Gambar via OCR Lokal...';
+                        this.importStatusText = 'Sedang mengenali huruf dan angka pada gambar. Mohon tunggu sebentar...';
+                        const res = await worker.recognize(file);
+                        const imgText = (res?.data?.text || '').trim();
+                        if (imgText !== '') {
+                            texts.push('[Halaman 1]\n' + imgText);
+                        }
+                    }
+
+                    return texts.join('\n\n').trim();
+                } catch (err) {
+                    console.warn('[SILAPMA OCR] Error saat menjalankan OCR lokal:', err);
+                    return '';
+                } finally {
+                    if (pdf && typeof pdf.destroy === 'function') {
+                        try {
+                            await pdf.destroy();
+                        } catch (e) {}
+                    }
+                    if (worker && typeof worker.terminate === 'function') {
+                        try {
+                            await worker.terminate();
+                        } catch (e) {}
+                    }
+                }
+            },
+
             async prepareOptimizedPdfPages(file, silent = false) {
+                const empty = { pages: [], text: '' };
                 const ext = (file.name.split('.').pop() || '').toLowerCase();
                 if (ext !== 'pdf' && file.type !== 'application/pdf') {
-                    return [];
+                    return empty;
                 }
 
                 const isStale = () => this.importPreRenderFileRef !== file;
@@ -1918,7 +2055,7 @@
                 try {
                     const pdfjsLib = await this.ensurePdfJsLoaded();
                     if (!pdfjsLib || isStale()) {
-                        return [];
+                        return empty;
                     }
 
                     if (!silent || this.importStep === 'extracting') {
@@ -1927,52 +2064,56 @@
                     }
 
                     const buffer = await file.arrayBuffer();
-                    if (isStale()) return [];
+                    if (isStale()) return empty;
 
                     pdf = await pdfjsLib.getDocument({ data: buffer }).promise;
                     const numPages = pdf.numPages || 0;
-
-                    if (numPages <= 0 || numPages > 12) {
-                        return [];
+                    if (numPages <= 0) {
+                        return empty;
                     }
 
-                    // Cek cepat lapisan teks; berhenti segera bila PDF teks digital
+                    // 1. Baca lapisan teks dari seluruh halaman (hingga 20 halaman pertama)
+                    const textPagesLimit = Math.min(numPages, 20);
                     let totalAlnum = 0;
-                    for (let p = 1; p <= numPages; p++) {
-                        if (isStale()) return [];
+                    const pageTexts = [];
+
+                    for (let p = 1; p <= textPagesLimit; p++) {
+                        if (isStale()) return empty;
                         const page = await pdf.getPage(p);
                         const content = await page.getTextContent();
-                        const text = (content.items || []).map((item) => item.str || '').join(' ');
+                        const text = (content.items || []).map((item) => item.str || '').join(' ').replace(/\s+/g, ' ').trim();
                         const alnum = text.replace(/[^\p{L}\p{N}]/gu, '');
                         totalAlnum += alnum.length;
-                        if (totalAlnum >= 500) {
-                            return [];
+                        if (text !== '') {
+                            pageTexts.push('[Halaman ' + p + ']\n' + text);
                         }
                     }
 
-                    const avgPerPage = totalAlnum / numPages;
-                    if (totalAlnum >= 150 && avgPerPage >= 40) {
-                        return [];
+                    const avgPerPage = totalAlnum / Math.max(1, textPagesLimit);
+                    if (totalAlnum >= 60 && (avgPerPage >= 25 || totalAlnum >= 200)) {
+                        // PDF teks digital -> kirim teks langsung tanpa render gambar
+                        return { pages: [], text: pageTexts.join('\n\n') };
                     }
 
-                    // PDF hasil scan -> render paralel 2 halaman sekaligus (880px, clean-white WebP)
+                    // 2. PDF hasil scan (non-OCR) -> render paralel 2 halaman sekaligus (maks. 12 halaman)
+                    const renderLimit = Math.min(numPages, 12);
                     const renderedPages = [];
                     let totalBytes = 0;
                     const maxTotalBytes = 3200000;
                     const targetWidth = 880;
                     const batchSize = 2;
 
-                    for (let start = 1; start <= numPages; start += batchSize) {
-                        if (isStale()) return [];
+                    for (let start = 1; start <= renderLimit; start += batchSize) {
+                        if (isStale()) return empty;
 
                         const batchNums = [];
-                        for (let p = start; p < start + batchSize && p <= numPages; p++) {
+                        for (let p = start; p < start + batchSize && p <= renderLimit; p++) {
                             batchNums.push(p);
                         }
 
                         if (!silent || this.importStep === 'extracting') {
-                            this.importStatusTitle = 'Mengoptimalkan Halaman Scan (' + Math.min(numPages, start + batchSize - 1) + '/' + numPages + ')...';
-                            this.importStatusText = 'Membersihkan latar kertas scan dan memotong margin kosong agar unggahan ke AI jauh lebih ringan dan tajam.';
+                            this.importStatusTitle = 'Mengoptimalkan Halaman Scan (' + Math.min(renderLimit, start + batchSize - 1) + '/' + renderLimit + ')...';
+                            this.importStatusText = 'Membersihkan latar kertas scan dan memotong margin kosong agar pembacaan jauh lebih cepat dan tajam.';
                         }
 
                         const batchResults = await Promise.all(
@@ -1981,19 +2122,19 @@
 
                         for (const item of batchResults) {
                             if (!item || !item.blob) {
-                                return [];
+                                return empty;
                             }
                             totalBytes += item.blob.size;
                             if (totalBytes > maxTotalBytes) {
-                                return [];
+                                return { pages: renderedPages, text: '' };
                             }
                             renderedPages.push(item);
                         }
                     }
 
-                    return isStale() ? [] : renderedPages;
+                    return isStale() ? empty : { pages: renderedPages, text: '' };
                 } catch (err) {
-                    return [];
+                    return empty;
                 } finally {
                     if (pdf && typeof pdf.destroy === 'function') {
                         try {
@@ -2018,39 +2159,38 @@
 
                 const startedClientAt = performance.now();
 
-                // Pakai hasil pre-render latar belakang bila tersedia untuk file ini
-                let aiPages = [];
+                let prepared = { pages: [], text: '' };
                 if (this.importPreRenderPromise && this.importPreRenderFileRef === this.importFile) {
-                    aiPages = await this.importPreRenderPromise;
+                    const res = await this.importPreRenderPromise;
+                    prepared = Array.isArray(res) ? { pages: res, text: '' } : (res || prepared);
                 } else {
                     this.importPreRenderFileRef = this.importFile;
-                    aiPages = await this.prepareOptimizedPdfPages(this.importFile, false);
+                    prepared = await this.prepareOptimizedPdfPages(this.importFile, false);
                 }
 
-                const formData = new FormData();
-                formData.append('document', this.importFile);
+                const aiPages = Array.isArray(prepared.pages) ? prepared.pages : [];
+                let extractedOcrText = (prepared.text || '').trim();
 
-                if (this.importSourceHint.trim() !== '') {
-                    formData.append('source_hint', this.importSourceHint.trim());
-                }
-                if (this.importFocusNote.trim() !== '') {
-                    formData.append('focus_note', this.importFocusNote.trim());
-                }
+                const buildRequestForm = (ocrTextPayload) => {
+                    const fd = new FormData();
+                    fd.append('document', this.importFile);
+                    if (this.importSourceHint.trim() !== '') {
+                        fd.append('source_hint', this.importSourceHint.trim());
+                    }
+                    if (this.importFocusNote.trim() !== '') {
+                        fd.append('focus_note', this.importFocusNote.trim());
+                    }
+                    if (ocrTextPayload && ocrTextPayload.length >= 30) {
+                        fd.append('ocr_text', ocrTextPayload.slice(0, 58000));
+                    } else if (aiPages.length > 0) {
+                        aiPages.forEach((item) => {
+                            fd.append('ai_pages[]', item.blob, item.filename);
+                        });
+                    }
+                    return fd;
+                };
 
-                if (aiPages.length > 0) {
-                    const totalCompressedBytes = aiPages.reduce((sum, item) => sum + item.blob.size, 0);
-                    aiPages.forEach((item) => {
-                        formData.append('ai_pages[]', item.blob, item.filename);
-                    });
-
-                    this.importStatusTitle = 'Gemini AI Sedang Membaca Dokumen Scan...';
-                    this.importStatusText = 'Mengirim ' + aiPages.length + ' halaman bersih (' + this.formatBytes(totalCompressedBytes) + ') agar pembacaan tabel & teks selesai jauh lebih cepat.';
-                } else {
-                    this.importStatusTitle = 'Gemini AI Sedang Membaca Dokumen...';
-                    this.importStatusText = 'Sistem sedang mengenali teks, tabel, tanggal, serta memecahnya menjadi draf butir pedoman yang terstruktur.';
-                }
-
-                try {
+                const postExtraction = async (formData) => {
                     const response = await fetch(extractUrl, {
                         method: 'POST',
                         headers: {
@@ -2060,6 +2200,44 @@
                         },
                         body: formData,
                     });
+                    let payload = {};
+                    try {
+                        payload = await response.json();
+                    } catch (e) {
+                        payload = {};
+                    }
+                    return { response, payload };
+                };
+
+                if (extractedOcrText !== '') {
+                    this.importStatusTitle = 'Mengekstrak Teks Dokumen PDF...';
+                    this.importStatusText = 'Teks PDF terdeteksi langsung. Menyusun draf butir pengetahuan yang rapi dan terstruktur...';
+                } else if (aiPages.length > 0) {
+                    const totalCompressedBytes = aiPages.reduce((sum, item) => sum + item.blob.size, 0);
+                    this.importStatusTitle = 'Gemini AI Sedang Membaca Dokumen Scan...';
+                    this.importStatusText = 'Mengirim ' + aiPages.length + ' halaman bersih (' + this.formatBytes(totalCompressedBytes) + ') untuk diekstrak.';
+                } else {
+                    this.importStatusTitle = 'Gemini AI Sedang Membaca Dokumen...';
+                    this.importStatusText = 'Sistem sedang mengenali teks, tabel, tanggal, serta memecahnya menjadi draf butir pedoman yang terstruktur.';
+                }
+
+                try {
+                    let { response, payload } = await postExtraction(buildRequestForm(extractedOcrText));
+
+                    // Jika dokumen berupa scan non-OCR / gambar & server Gemini sedang 503/429 -> otomatis jalankan OCR lokal di browser
+                    if (!response.ok && payload?.needs_client_ocr && extractedOcrText === '') {
+                        const localOcrText = await this.runClientSideOcr(this.importFile, aiPages);
+                        if (localOcrText.replace(/[^\p{L}\p{N}]/gu, '').length >= 40) {
+                            extractedOcrText = localOcrText;
+                            this.importStatusTitle = 'Menyusun Butir Pengetahuan dari Hasil OCR Lokal...';
+                            this.importStatusText = 'Teks berhasil dibaca secara lokal. Merapikan struktur butir pedoman untuk Anda review...';
+                            ({ response, payload } = await postExtraction(buildRequestForm(extractedOcrText)));
+                        } else {
+                            this.importStep = 'upload';
+                            this.importError = 'Layanan Gemini AI sedang padat/mencapai batas kuota, dan OCR lokal belum dapat membaca teks pada scan/gambar ini. Pastikan gambar tajam/tidak buram atau coba lagi beberapa saat lagi.';
+                            return;
+                        }
+                    }
 
                     if (response.status === 429) {
                         this.importStep = 'upload';
@@ -2072,8 +2250,6 @@
                         this.importError = 'Sesi login Anda telah berakhir. Silakan muat ulang halaman dan masuk kembali.';
                         return;
                     }
-
-                    const payload = await response.json();
 
                     if (!response.ok) {
                         this.importStep = 'upload';

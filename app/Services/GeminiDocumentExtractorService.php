@@ -29,6 +29,8 @@ class GeminiDocumentExtractorService
   }
 
   /**
+   * Mengurutkan model tercepat (flash-lite -> flash-latest -> flash -> lainnya).
+   *
    * @return array<int, string>
    */
   public function configuredModels(): array
@@ -38,7 +40,28 @@ class GeminiDocumentExtractorService
       return [];
     }
 
-    return array_values(array_unique(array_filter(array_map('trim', $models))));
+    $clean = array_values(array_unique(array_filter(array_map('trim', $models))));
+
+    usort($clean, static function (string $a, string $b): int {
+      $rank = static function (string $m): int {
+        $low = strtolower($m);
+        if (str_contains($low, 'flash-lite')) {
+          return 0;
+        }
+        if (str_contains($low, 'flash-latest')) {
+          return 1;
+        }
+        if (str_contains($low, 'flash')) {
+          return 2;
+        }
+
+        return 3;
+      };
+
+      return $rank($a) <=> $rank($b);
+    });
+
+    return $clean;
   }
 
   /**
@@ -50,7 +73,8 @@ class GeminiDocumentExtractorService
     ?string $sourceHint = null,
     ?string $focusNote = null,
     ?int $categoryId = null,
-    array $preRenderedPages = []
+    array $preRenderedPages = [],
+    ?string $externalExtractedText = null
   ): array {
     $sourcePath = $file->getPathname();
     if ($sourcePath === '') {
@@ -58,11 +82,7 @@ class GeminiDocumentExtractorService
       $sourcePath = is_string($realPath) ? $realPath : '';
     }
 
-    if ($sourcePath === '') {
-      return $this->fail('Berkas tidak dapat dibaca oleh server. Silakan unggah ulang.');
-    }
-
-    if (!is_readable($sourcePath)) {
+    if ($sourcePath === '' || !is_readable($sourcePath)) {
       return $this->fail('Berkas tidak dapat dibaca oleh server. Silakan unggah ulang.');
     }
 
@@ -79,35 +99,13 @@ class GeminiDocumentExtractorService
       $sourceHint,
       $focusNote,
       $categoryId,
-      $preRenderedPages
+      $preRenderedPages,
+      $externalExtractedText
     );
   }
 
   /**
-   * Hybrid Fast-Path Multi-Jalur:
-   * 1) PDF scan dengan halaman WebP/JPEG ringkas dari browser -> kirim inline langsung (~10-14 dtk).
-   * 2) PDF teks digital -> parse lokal smalot/pdfparser -> kirim teks murni (~4-6 dtk).
-   * 3) Gambar tunggal (JPG/PNG) -> kompres salinan di memori via PHP GD -> kirim inline ringkas.
-   * 4) Fallback PDF scan tanpa pre-render -> unggah via Gemini Files API.
-   *
    * @param  array<int, array{mime: string, data: string}>  $preRenderedPages
-   * @return array{
-   *     success: bool,
-   *     error: string|null,
-   *     model_used: string|null,
-   *     extraction_mode: string|null,
-   *     duration_sec: float,
-   *     document_summary: string,
-   *     detected_source: string,
-   *     items: array<int, array{
-   *         kode_butir: string,
-   *         judul: string,
-   *         konten: string,
-   *         sumber_pedoman: string,
-   *         is_active: bool,
-   *         selected: bool
-   *     }>
-   * }
    */
   public function extractFromPath(
     string $absolutePath,
@@ -117,19 +115,12 @@ class GeminiDocumentExtractorService
     ?string $sourceHint = null,
     ?string $focusNote = null,
     ?int $categoryId = null,
-    array $preRenderedPages = []
+    array $preRenderedPages = [],
+    ?string $externalExtractedText = null
   ): array {
     $startedAt = microtime(true);
 
-    if (!$this->isConfigured()) {
-      return $this->fail('Layanan Gemini AI belum aktif. Periksa konfigurasi GEMINI_API_KEY di file .env.');
-    }
-
-    if (!is_file($absolutePath)) {
-      return $this->fail('Berkas dokumen tidak ditemukan di penyimpanan sementara.');
-    }
-
-    if (!is_readable($absolutePath)) {
+    if (!is_file($absolutePath) || !is_readable($absolutePath)) {
       return $this->fail('Berkas dokumen tidak dapat dibaca dari penyimpanan sementara.');
     }
 
@@ -137,70 +128,110 @@ class GeminiDocumentExtractorService
     if ($fileSize <= 0) {
       return $this->fail('Berkas yang diunggah kosong.');
     }
-
     if ($fileSize > self::MAX_BYTES) {
       return $this->fail('Ukuran berkas melebihi batas maksimal 8 MB.');
     }
 
+    // 1. Kumpulkan teks lokal terlebih dahulu (dari OCR/PDF.js browser atau smalot/pdfparser server)
+    $availableText = $this->normalizeExternalText($externalExtractedText);
+    $textFromClientOcr = $availableText !== null;
+
+    if ($availableText === null && $mimeType === 'application/pdf') {
+      $availableText = $this->extractPdfTextLocally($absolutePath);
+    }
+
+    // 2. Cek apakah Gemini siap atau sedang cooldown kuota harian seluruhnya
+    $models = $this->configuredModels();
+    $healthyModels = array_values(array_filter(
+      $models,
+      fn(string $model): bool => !$this->isInCooldown($model)
+    ));
+
+    $allDailyExhausted = !$this->isConfigured() || ($healthyModels === []
+      && array_values(array_filter($models, fn(string $m): bool => !$this->isDailyQuotaExhausted($m))) === []
+    );
+
+    if ($allDailyExhausted) {
+      if ($availableText !== null) {
+        Log::info('Seluruh model Gemini sedang cooldown kuota harian, mengekstrak dokumen via Parser Lokal SILAPMA.', [
+          'file_name' => $originalName,
+          'source' => $textFromClientOcr ? 'client_ocr' : 'local_pdf_parser',
+        ]);
+
+        return $this->buildLocalExtractionFallback(
+          $availableText,
+          $originalName,
+          $sourceHint,
+          $categoryId,
+          $categoryName,
+          $startedAt,
+          $textFromClientOcr ? 'local_ocr_fallback' : 'local_pdf_fallback'
+        );
+      }
+
+      return $this->fail(
+        'Kuota Gemini API sedang mencapai batas harian sementara. Mengalihkan ke OCR lokal browser...',
+        true
+      );
+    }
+
+    $modelsToTry = $healthyModels !== []
+      ? array_slice($healthyModels, 0, 2)
+      : array_slice(
+        array_values(array_filter($models, fn(string $m): bool => !$this->isDailyQuotaExhausted($m))),
+        0,
+        1
+      );
+
+    // 3. Siapkan payload optimal
     $baseUrl = rtrim((string) config('services.gemini.base_url'), '/');
     $apiOrigin = $this->resolveApiOrigin($baseUrl);
     $apiKey = (string) config('services.gemini.api_key');
 
-    $localPdfText = null;
     $inlineMediaParts = [];
     $uploadedFileUri = null;
     $uploadedFileName = null;
     $uploadedFileMime = null;
     $extractionMode = 'pdf_text_fast';
-    $timeout = 25;
+    $timeout = 18;
 
-    if ($preRenderedPages !== []) {
-      // Jalur 1: Halaman PDF scan sudah dirender ringkas (WebP/JPEG) dari browser
+    if ($availableText !== null) {
+      $extractionMode = $textFromClientOcr ? 'ocr_text_fast' : 'pdf_text_fast';
+      $timeout = 18;
+    } elseif ($preRenderedPages !== []) {
       if (function_exists('set_time_limit')) {
         @set_time_limit(90);
       }
       $inlineMediaParts = $preRenderedPages;
       $extractionMode = 'multimodal_pages_fast';
-      $timeout = 60;
+      $timeout = 32;
     } elseif ($mimeType === 'application/pdf') {
-      // Jalur 2A: Coba baca teks lokal untuk PDF digital
-      $localPdfText = $this->extractPdfTextLocally($absolutePath);
-
-      if ($localPdfText !== null) {
-        $extractionMode = 'pdf_text_fast';
-        $timeout = 25;
-      } else {
-        // Jalur 2B: Fallback PDF scan penuh via Gemini Files API
-        if (function_exists('set_time_limit')) {
-          @set_time_limit(120);
-        }
-
-        $binary = file_get_contents($absolutePath);
-        if ($binary === false) {
-          return $this->fail('Gagal membaca isi berkas dokumen.');
-        }
-
-        $uploaded = $this->uploadToGeminiFilesApi($apiOrigin, $apiKey, $binary, $mimeType, $originalName);
-        if ($uploaded !== null) {
-          $uploadedFileUri = $uploaded['uri'];
-          $uploadedFileName = $uploaded['name'];
-          $uploadedFileMime = $mimeType;
-          $extractionMode = 'multimodal_files_api';
-        } else {
-          $inlineMediaParts[] = [
-            'mime' => $mimeType,
-            'data' => base64_encode($binary),
-          ];
-          $extractionMode = 'multimodal_inline';
-        }
-        $timeout = 90;
-      }
-    } else {
-      // Jalur 3: Foto/Screenshot surat edaran (JPG/PNG) -> kompres salinan di memori via GD
       if (function_exists('set_time_limit')) {
         @set_time_limit(90);
       }
+      $binary = file_get_contents($absolutePath);
+      if ($binary === false) {
+        return $this->fail('Gagal membaca isi berkas dokumen.');
+      }
 
+      $uploaded = $this->uploadToGeminiFilesApi($apiOrigin, $apiKey, $binary, $mimeType, $originalName);
+      if ($uploaded !== null) {
+        $uploadedFileUri = $uploaded['uri'];
+        $uploadedFileName = $uploaded['name'];
+        $uploadedFileMime = $mimeType;
+        $extractionMode = 'multimodal_files_api';
+      } else {
+        $inlineMediaParts[] = [
+          'mime' => $mimeType,
+          'data' => base64_encode($binary),
+        ];
+        $extractionMode = 'multimodal_inline';
+      }
+      $timeout = 45;
+    } else {
+      if (function_exists('set_time_limit')) {
+        @set_time_limit(75);
+      }
       $binary = file_get_contents($absolutePath);
       if ($binary === false) {
         return $this->fail('Gagal membaca isi berkas gambar.');
@@ -216,7 +247,7 @@ class GeminiDocumentExtractorService
           'data' => base64_encode($sendBinary),
         ];
         $extractionMode = 'multimodal_image_fast';
-        $timeout = 45;
+        $timeout = 28;
       } else {
         $uploaded = $this->uploadToGeminiFilesApi($apiOrigin, $apiKey, $sendBinary, $sendMime, $originalName);
         if ($uploaded !== null) {
@@ -231,11 +262,10 @@ class GeminiDocumentExtractorService
           ];
           $extractionMode = 'multimodal_inline';
         }
-        $timeout = 75;
+        $timeout = 40;
       }
     }
 
-    // Jadwalkan pembersihan file Gemini setelah respons dikirim agar tidak menambah durasi tunggu
     if ($uploadedFileName !== null) {
       $fileToDelete = $uploadedFileName;
       app()->terminating(function () use ($apiOrigin, $apiKey, $fileToDelete): void {
@@ -249,22 +279,14 @@ class GeminiDocumentExtractorService
       $categoryName,
       $sourceHint,
       $focusNote,
-      $localPdfText
+      $availableText
     );
 
-    $models = $this->configuredModels();
-    $healthyModels = array_values(array_filter(
-      $models,
-      fn(string $model): bool => !Cache::has($this->cooldownKey($model))
-    ));
-    $modelsToTry = $healthyModels !== [] ? $healthyModels : $models;
-
     $lastFailureReason = 'Tidak ada model Gemini yang merespons.';
-    $quotaHitCount = 0;
 
     foreach ($modelsToTry as $model) {
       $endpoint = "{$baseUrl}/{$model}:generateContent";
-      $disableThinking = !Cache::has($this->noThinkingConfigKey($model));
+      $disableThinking = !$this->isNoThinkingConfig($model);
 
       try {
         $response = $this->sendGeminiRequest(
@@ -281,7 +303,8 @@ class GeminiDocumentExtractorService
 
         if (
           !$response->successful()
-          && $response->status() === 400 && $disableThinking
+          && $response->status() === 400
+          && $disableThinking
           && str_contains(strtolower($response->body()), 'thinking')
         ) {
           $this->rememberNoThinkingConfig($model);
@@ -307,29 +330,21 @@ class GeminiDocumentExtractorService
             'model' => $model,
             'mode' => $extractionMode,
             'http_status' => $status,
-            'message' => mb_substr($errorMessage, 0, 300),
+            'message' => mb_substr($errorMessage, 0, 240),
           ]);
 
           if ($status === 400 && str_contains(strtoupper($errorMessage), 'API_KEY_INVALID')) {
             break;
           }
 
-          if ($status === 429) {
-            $quotaHitCount++;
-            $this->markModelCooldown($model, 600);
-          } elseif ($status === 404) {
-            $this->markModelCooldown($model, 600);
-          } else {
-            $this->markModelCooldown($model, 90);
-          }
-
+          $this->applySmartCooldown($model, $status, $errorMessage);
           continue;
         }
 
         $rawText = $this->extractCandidateText($response->json());
         if ($rawText === '') {
           $lastFailureReason = "Model {$model} mengembalikan hasil kosong.";
-          Log::warning($lastFailureReason, ['model' => $model, 'mode' => $extractionMode]);
+          $this->markModelCooldown($model, 45);
           continue;
         }
 
@@ -351,19 +366,9 @@ class GeminiDocumentExtractorService
           continue;
         }
 
-        $inlinePayloadKb = round(
-          array_reduce(
-            $inlineMediaParts,
-            fn(int $carry, array $part): int => $carry + strlen($part['data']),
-            0
-          ) / 1024,
-          1
-        );
-
-        Log::info('Ekstraksi dokumen basis pengetahuan berhasil.', [
+        Log::info('Ekstraksi dokumen basis pengetahuan berhasil via Gemini.', [
           'model' => $model,
           'mode' => $extractionMode,
-          'payload_kb' => $inlinePayloadKb,
           'duration_sec' => $durationSec,
           'items_count' => count($parsed['items']),
           'file_name' => $originalName,
@@ -372,57 +377,396 @@ class GeminiDocumentExtractorService
         return $parsed;
       } catch (Throwable $exception) {
         $lastFailureReason = "Model {$model} exception: {$exception->getMessage()}";
-        Log::warning('Koneksi ekstraksi dokumen Gemini bermasalah, beralih ke model cadangan.', [
+        Log::warning('Koneksi ekstraksi dokumen Gemini bermasalah, beralih ke cadangan.', [
           'model' => $model,
           'mode' => $extractionMode,
           'exception' => $exception->getMessage(),
         ]);
-        $this->markModelCooldown($model, 90);
+        $this->markModelCooldown($model, 45);
         continue;
       }
     }
 
-    Log::error('Seluruh model Gemini gagal mengekstrak dokumen basis pengetahuan.', [
+    // 4. Fallback Otomatis bila seluruh model Gemini gagal (503/429/timeout)
+    Log::warning('Seluruh model Gemini gagal mengekstrak dokumen, beralih ke jalur cadangan lokal.', [
       'models_tried' => $modelsToTry,
       'mode' => $extractionMode,
+      'has_local_text' => $availableText !== null,
       'file_name' => $originalName,
-      'last_failure' => $lastFailureReason,
+      'last_failure' => mb_substr($lastFailureReason, 0, 240),
     ]);
 
-    if ($quotaHitCount > 0 && $quotaHitCount === count($modelsToTry)) {
-      return $this->fail(
-        'Kuota permintaan Gemini API sedang mencapai batas sementara (HTTP 429). Silakan tunggu beberapa menit lalu coba ekstrak kembali.'
+    if ($availableText !== null) {
+      return $this->buildLocalExtractionFallback(
+        $availableText,
+        $originalName,
+        $sourceHint,
+        $categoryId,
+        $categoryName,
+        $startedAt,
+        $textFromClientOcr ? 'local_ocr_fallback' : 'local_pdf_fallback'
       );
     }
 
     return $this->fail(
-      'AI gagal membaca atau mengekstrak dokumen tersebut. Pastikan teks pada PDF/gambar terbaca jelas, koneksi internet stabil, lalu coba kembali.'
+      'Layanan Gemini AI sedang sibuk sementara. Menjalankan pembacaan OCR lokal di browser...',
+      true
     );
+  }
+
+  private function buildLocalExtractionFallback(
+    string $rawText,
+    string $originalName,
+    ?string $sourceHint,
+    ?int $categoryId,
+    string $categoryName,
+    float $startedAt,
+    string $mode
+  ): array {
+    $cleanedLines = $this->cleanDocumentNoiseLines($rawText);
+    if ($cleanedLines === []) {
+      return $this->fail('Teks terbaca pada dokumen terlalu sedikit untuk disusun menjadi basis pengetahuan.');
+    }
+
+    $fallbackSource = filled($sourceHint)
+      ? trim((string) $sourceHint)
+      : $this->detectSourceTitleFromLines($cleanedLines, $originalName);
+    $finalSource = $this->cleanSourceTitle($fallbackSource);
+
+    $sections = $this->splitLinesIntoThematicSections($cleanedLines, $finalSource, $categoryName);
+    if ($sections === []) {
+      return $this->fail('Tidak ditemukan uraian informasi yang memadai pada dokumen.');
+    }
+
+    $codePlan = $this->resolveNextCodePattern($categoryId, $categoryName);
+    $allExistingCodes = $codePlan['existing_codes'];
+    $prefix = $codePlan['prefix'];
+    $separator = $codePlan['separator'];
+    $padLength = $codePlan['pad_length'];
+    $nextNumber = $codePlan['next_number'];
+    $usedInBatch = [];
+
+    $normalizedItems = [];
+    foreach (array_slice($sections, 0, 8) as $sec) {
+      $judul = mb_substr(trim($this->formatter->sanitize($sec['judul'])), 0, 150);
+      $konten = mb_substr(trim($this->formatter->sanitize($sec['konten'])), 0, 5000);
+
+      if (mb_strlen($judul) < 4) {
+        $judul = mb_substr($finalSource . ' — Bagian ' . (count($normalizedItems) + 1), 0, 150);
+      }
+      if (mb_strlen($konten) < 10) {
+        continue;
+      }
+
+      $assignedCode = $this->allocateNextUniqueCode(
+        $prefix,
+        $separator,
+        $padLength,
+        $nextNumber,
+        $allExistingCodes,
+        $usedInBatch
+      );
+
+      $normalizedItems[] = [
+        'kode_butir' => $assignedCode,
+        'judul' => $judul,
+        'konten' => $konten,
+        'sumber_pedoman' => $finalSource,
+        'is_active' => true,
+        'selected' => true,
+      ];
+    }
+
+    if ($normalizedItems === []) {
+      return $this->fail('Isi teks dokumen tidak mencukupi untuk membentuk butir pengetahuan.');
+    }
+
+    $durationSec = max(0.05, round(microtime(true) - $startedAt, 2));
+    $modeLabel = $mode === 'local_ocr_fallback'
+      ? 'OCR Lokal Browser + Parser SILAPMA'
+      : 'Parser PDF Lokal SILAPMA (Mode Cadangan)';
+
+    $summary = sprintf(
+      'Dokumen "%s" berhasil diekstrak menjadi %d draf butir pengetahuan bidang %s menggunakan %s (silakan tinjau dan rapikan bila diperlukan).',
+      $finalSource,
+      count($normalizedItems),
+      $categoryName,
+      $mode === 'local_ocr_fallback' ? 'OCR lokal' : 'parser teks lokal'
+    );
+
+    return [
+      'success' => true,
+      'error' => null,
+      'model_used' => $modeLabel,
+      'extraction_mode' => $mode,
+      'duration_sec' => $durationSec,
+      'document_summary' => mb_substr($summary, 0, 350),
+      'detected_source' => $finalSource,
+      'items' => $normalizedItems,
+    ];
+  }
+
+  /**
+   * @return array<int, string>
+   */
+  private function cleanDocumentNoiseLines(string $rawText): array
+  {
+    $normalized = str_replace(["\r\n", "\r"], "\n", $rawText);
+    $rawLines = explode("\n", $normalized);
+
+    $noisePatterns = [
+      '/^\[Halaman\s+\d+\]$/iu',
+      '/^(?:Halaman|Hal\.?|Page)\s+\d+(?:\s*(?:dari|\/|of)\s*\d+)?$/iu',
+      '/^\d{1,3}$/',
+      '/^KEMENTERIAN\s+AGAMA/iu',
+      '/^Telp\.?\s*\(?\d+/iu',
+      '/^URL\s*:/iu',
+      '/^www\.[a-z0-9.-]+/iu',
+      '/^[-_=•·]{3,}$/u',
+    ];
+
+    $clean = [];
+    $fallbackAll = [];
+    foreach ($rawLines as $line) {
+      $trimmed = preg_replace('/[ \t]+/u', ' ', trim($line)) ?? '';
+      if ($trimmed === '') {
+        continue;
+      }
+      $fallbackAll[] = $trimmed;
+
+      $isNoise = false;
+      foreach ($noisePatterns as $pat) {
+        if (preg_match($pat, $trimmed) === 1) {
+          $isNoise = true;
+          break;
+        }
+      }
+
+      if (!$isNoise) {
+        $clean[] = $trimmed;
+      }
+    }
+
+    return count($clean) >= 2 ? $clean : $fallbackAll;
+  }
+
+  /**
+   * @param  array<int, string>  $lines
+   */
+  private function detectSourceTitleFromLines(array $lines, string $originalName): string
+  {
+    $fileBase = trim((string) pathinfo($originalName, PATHINFO_FILENAME));
+    $fileBase = preg_replace('/[_-]+/', ' ', $fileBase) ?? $fileBase;
+
+    foreach (array_slice($lines, 0, 8) as $line) {
+      $len = mb_strlen($line);
+      if ($len < 12 || $len > 110) {
+        continue;
+      }
+      if (preg_match('/^(?:PEDOMAN|PANDUAN|SURAT\s+EDARAN|PENGUMUMAN|KEPUTUSAN|PERATURAN|KETENTUAN|SOP|JADWAL|TATA\s+TERTIB)/iu', $line)) {
+        return $line;
+      }
+    }
+
+    return $fileBase !== '' ? $fileBase : 'Dokumen Pedoman SILAPMA';
+  }
+
+  /**
+   * @param  array<int, string>  $lines
+   * @return array<int, array{judul: string, konten: string}>
+   */
+  private function splitLinesIntoThematicSections(array $lines, string $docTitle, string $categoryName): array
+  {
+    $fullText = implode("\n", $lines);
+    $totalChars = mb_strlen($fullText);
+
+    if ($totalChars <= 1400) {
+      return [[
+        'judul' => mb_substr($docTitle, 0, 140),
+        'konten' => $this->formatLinesAsCleanContent($lines),
+      ]];
+    }
+
+    $sections = [];
+    $currentTitle = $docTitle;
+    $currentBody = [];
+
+    foreach ($lines as $line) {
+      if ($this->looksLikeSectionHeading($line) && count($currentBody) >= 2) {
+        $sections[] = [
+          'judul' => $currentTitle,
+          'body_lines' => $currentBody,
+        ];
+        $currentTitle = $this->cleanHeadingText($line);
+        $currentBody = [];
+      } else {
+        $currentBody[] = $line;
+      }
+    }
+
+    if ($currentBody !== []) {
+      $sections[] = [
+        'judul' => $currentTitle,
+        'body_lines' => $currentBody,
+      ];
+    }
+
+    if (count($sections) <= 1 && $totalChars > 2200) {
+      $sections = $this->chunkFlatLinesBalanced($lines, $docTitle, 1300, 6);
+    }
+
+    $merged = [];
+    foreach ($sections as $sec) {
+      $content = $this->formatLinesAsCleanContent($sec['body_lines']);
+      if (mb_strlen($content) < 80 && $merged !== []) {
+        $lastIdx = count($merged) - 1;
+        $merged[$lastIdx]['konten'] .= "\n\n" . $sec['judul'] . "\n" . $content;
+        continue;
+      }
+      $merged[] = [
+        'judul' => mb_substr($sec['judul'] ?: "Ketentuan {$categoryName}", 0, 140),
+        'konten' => $content,
+      ];
+    }
+
+    while (count($merged) > 8) {
+      $last = array_pop($merged);
+      $prevIdx = count($merged) - 1;
+      $merged[$prevIdx]['konten'] = mb_substr(
+        $merged[$prevIdx]['konten'] . "\n\n" . $last['judul'] . "\n" . $last['konten'],
+        0,
+        4800
+      );
+    }
+
+    return $merged;
+  }
+
+  private function looksLikeSectionHeading(string $line): bool
+  {
+    $len = mb_strlen($line);
+    if ($len < 6 || $len > 95) {
+      return false;
+    }
+    if (str_ends_with($line, '.') && !preg_match('/^(?:BAB|PASAL|BAGIAN)\s+/iu', $line)) {
+      return false;
+    }
+    if (preg_match('/^(?:BAB\s+[IVX0-9]+|PASAL\s+\d+|BUTIR\s+[A-Z0-9]+|[IVX]{1,4}\.\s+[A-Z]|[A-Z]\.\s+[A-Z]|\d{1,2}\.\s+[A-Z][^\n]{3,70})$/u', $line)) {
+      return true;
+    }
+    if ($len >= 8 && $len <= 70 && $line === mb_strtoupper($line, 'UTF-8') && preg_match('/[A-Z]{4,}/', $line)) {
+      return true;
+    }
+
+    return false;
+  }
+
+  private function cleanHeadingText(string $heading): string
+  {
+    $clean = preg_replace('/^(?:[IVX]{1,4}\.|[A-Z]\.|\d{1,2}\.)\s*/u', '', trim($heading)) ?? $heading;
+    $clean = trim($clean, " \t\n\r\0\x0B:-");
+    if ($clean === mb_strtoupper($clean, 'UTF-8') && mb_strlen($clean) > 10) {
+      $clean = mb_convert_case(mb_strtolower($clean, 'UTF-8'), MB_CASE_TITLE, 'UTF-8');
+    }
+
+    return $clean !== '' ? $clean : trim($heading);
+  }
+
+  /**
+   * @param  array<int, string>  $lines
+   * @return array<int, array{judul: string, body_lines: array<int, string>}>
+   */
+  private function chunkFlatLinesBalanced(array $lines, string $docTitle, int $targetChars, int $maxChunks): array
+  {
+    $chunks = [];
+    $buf = [];
+    $len = 0;
+
+    foreach ($lines as $line) {
+      $buf[] = $line;
+      $len += mb_strlen($line) + 1;
+      if ($len >= $targetChars && count($chunks) < $maxChunks - 1) {
+        $chunks[] = [
+          'judul' => $this->deriveChunkTitle($buf, $docTitle, count($chunks) + 1),
+          'body_lines' => $buf,
+        ];
+        $buf = [];
+        $len = 0;
+      }
+    }
+
+    if ($buf !== []) {
+      $chunks[] = [
+        'judul' => $this->deriveChunkTitle($buf, $docTitle, count($chunks) + 1),
+        'body_lines' => $buf,
+      ];
+    }
+
+    return $chunks;
+  }
+
+  /**
+   * @param  array<int, string>  $buf
+   */
+  private function deriveChunkTitle(array $buf, string $docTitle, int $partNum): string
+  {
+    $first = trim((string) ($buf[0] ?? ''));
+    if (mb_strlen($first) >= 8 && mb_strlen($first) <= 90) {
+      return $this->cleanHeadingText($first);
+    }
+
+    return mb_substr("{$docTitle} (Bagian {$partNum})", 0, 140);
+  }
+
+  /**
+   * @param  array<int, string>  $lines
+   */
+  private function formatLinesAsCleanContent(array $lines): string
+  {
+    $out = [];
+    foreach ($lines as $line) {
+      if (preg_match('/^([•·o*]|-|\d+\)|[a-z]\))\s+(.+)$/u', $line, $m)) {
+        $out[] = '- ' . trim($m[2]);
+      } else {
+        $out[] = $line;
+      }
+    }
+
+    return trim(implode("\n", $out));
+  }
+
+  private function normalizeExternalText(?string $raw): ?string
+  {
+    if (!filled($raw)) {
+      return null;
+    }
+
+    $cleaned = $this->cleanExtractedPdfPageText((string) $raw);
+    $alnum = preg_replace('/[^\p{L}\p{N}]/u', '', $cleaned) ?? '';
+    if (mb_strlen($alnum) < 40) {
+      return null;
+    }
+
+    if (mb_strlen($cleaned) > self::MAX_TEXT_CHARS) {
+      $cleaned = mb_substr($cleaned, 0, self::MAX_TEXT_CHARS)
+        . "\n\n[Catatan: sebagian teks lanjutan dipotong otomatis karena dokumen sangat panjang.]";
+    }
+
+    return $cleaned;
   }
 
   public function resolveAllowedMime(?string $detectedMime, ?string $extension = null): ?string
   {
-    $mime = strtolower(trim((string)$detectedMime));
-    $ext = strtolower(trim((string)$extension));
+    $mime = strtolower(trim((string) $detectedMime));
+    $ext = strtolower(trim((string) $extension));
 
-    if ($mime === 'application/pdf') {
+    if ($mime === 'application/pdf' || $ext === 'pdf') {
       return 'application/pdf';
     }
-    if ($ext === 'pdf') {
-      return 'application/pdf';
-    }
-
-    if (in_array($mime, ['image/jpeg', 'image/jpg', 'image/pjpeg'], true)) {
+    if (in_array($mime, ['image/jpeg', 'image/jpg', 'image/pjpeg'], true) || in_array($ext, ['jpg', 'jpeg'], true)) {
       return 'image/jpeg';
     }
-    if (in_array($ext, ['jpg', 'jpeg'], true)) {
-      return 'image/jpeg';
-    }
-
-    if ($mime === 'image/png') {
-      return 'image/png';
-    }
-    if ($ext === 'png') {
+    if ($mime === 'image/png' || $ext === 'png') {
       return 'image/png';
     }
 
@@ -430,24 +774,13 @@ class GeminiDocumentExtractorService
   }
 
   /**
-   * Memperkecil resolusi dan mengompres salinan gambar (JPG/PNG) di memori
-   * dengan PHP GD agar unggahan ke Gemini jauh lebih cepat tanpa mengubah file asli.
-   *
    * @return array{binary: string, mime: string}
    */
   private function optimizeImageForAi(string $binary, string $mimeType): array
   {
     $fallback = ['binary' => $binary, 'mime' => $mimeType];
 
-    if (strlen($binary) <= 220000) {
-      return $fallback;
-    }
-
-    if (!extension_loaded('gd')) {
-      return $fallback;
-    }
-
-    if (!function_exists('imagecreatefromstring')) {
+    if (strlen($binary) <= 220000 || !extension_loaded('gd') || !function_exists('imagecreatefromstring')) {
       return $fallback;
     }
 
@@ -459,12 +792,7 @@ class GeminiDocumentExtractorService
 
       $origW = imagesx($src);
       $origH = imagesy($src);
-      if ($origW <= 0) {
-        imagedestroy($src);
-
-        return $fallback;
-      }
-      if ($origH <= 0) {
+      if ($origW <= 0 || $origH <= 0) {
         imagedestroy($src);
 
         return $fallback;
@@ -548,8 +876,8 @@ class GeminiDocumentExtractorService
           'Content-Type' => 'application/json',
           'Expect' => '',
         ])
-        ->connectTimeout(10)
-        ->timeout(20)
+        ->connectTimeout(6)
+        ->timeout(15)
         ->post("{$apiOrigin}/upload/v1beta/files", [
           'file' => [
             'display_name' => $displayName !== '' ? $displayName : 'dokumen-silapma',
@@ -557,18 +885,10 @@ class GeminiDocumentExtractorService
         ]);
 
       if (!$initResponse->successful()) {
-        Log::warning('Inisialisasi upload Gemini Files API gagal, beralih ke inline Base64.', [
-          'http_status' => $initResponse->status(),
-          'body' => mb_substr($initResponse->body(), 0, 250),
-        ]);
-
         return null;
       }
 
-      $uploadUrl = (string) $initResponse->header('X-Goog-Upload-URL');
-      if ($uploadUrl === '') {
-        $uploadUrl = (string) $initResponse->header('x-goog-upload-url');
-      }
+      $uploadUrl = (string) ($initResponse->header('X-Goog-Upload-URL') ?: $initResponse->header('x-goog-upload-url'));
       if ($uploadUrl === '') {
         return null;
       }
@@ -582,17 +902,12 @@ class GeminiDocumentExtractorService
           'X-Goog-Upload-Command' => 'upload, finalize',
           'Expect' => '',
         ])
-        ->connectTimeout(10)
-        ->timeout(60)
+        ->connectTimeout(8)
+        ->timeout(35)
         ->withBody($binary, $mimeType)
         ->post($uploadUrl);
 
       if (!$uploadResponse->successful()) {
-        Log::warning('Upload biner Gemini Files API gagal, beralih ke inline Base64.', [
-          'http_status' => $uploadResponse->status(),
-          'body' => mb_substr($uploadResponse->body(), 0, 250),
-        ]);
-
         return null;
       }
 
@@ -605,24 +920,18 @@ class GeminiDocumentExtractorService
       $fileUri = (string) ($fileData['uri'] ?? '');
       $state = strtoupper((string) ($fileData['state'] ?? 'ACTIVE'));
 
-      if ($fileName === '') {
-        return null;
-      }
-      if ($fileUri === '') {
+      if ($fileName === '' || $fileUri === '') {
         return null;
       }
 
       $polls = 0;
-      while ($state === 'PROCESSING' && $polls < 10) {
-        usleep(500000);
+      while ($state === 'PROCESSING' && $polls < 8) {
+        usleep(450000);
         $polls++;
-        $statusRes = Http::withOptions([
-          'force_ip_resolve' => 'v4',
-          'version' => '1.1',
-        ])
+        $statusRes = Http::withOptions(['force_ip_resolve' => 'v4', 'version' => '1.1'])
           ->withHeaders(['X-goog-api-key' => $apiKey])
-          ->connectTimeout(8)
-          ->timeout(15)
+          ->connectTimeout(6)
+          ->timeout(12)
           ->get("{$apiOrigin}/v1beta/" . ltrim($fileName, '/'));
 
         if (!$statusRes->successful()) {
@@ -643,15 +952,8 @@ class GeminiDocumentExtractorService
         return null;
       }
 
-      return [
-        'name' => $fileName,
-        'uri' => $fileUri,
-      ];
-    } catch (Throwable $exception) {
-      Log::warning('Exception saat upload ke Gemini Files API, beralih ke inline Base64.', [
-        'exception' => $exception->getMessage(),
-      ]);
-
+      return ['name' => $fileName, 'uri' => $fileUri];
+    } catch (Throwable) {
       return null;
     }
   }
@@ -659,16 +961,12 @@ class GeminiDocumentExtractorService
   private function deleteGeminiFileQuietly(string $apiOrigin, string $apiKey, string $fileName): void
   {
     try {
-      Http::withOptions([
-        'force_ip_resolve' => 'v4',
-        'version' => '1.1',
-      ])
+      Http::withOptions(['force_ip_resolve' => 'v4', 'version' => '1.1'])
         ->withHeaders(['X-goog-api-key' => $apiKey])
         ->connectTimeout(5)
-        ->timeout(10)
+        ->timeout(8)
         ->delete("{$apiOrigin}/v1beta/" . ltrim($fileName, '/'));
     } catch (Throwable) {
-      // Abaikan: file otomatis kedaluwarsa di server Google dalam 48 jam
     }
   }
 
@@ -722,10 +1020,10 @@ class GeminiDocumentExtractorService
       }
 
       $avgPerPage = $totalAlnumChars / $pageCount;
-      if ($totalAlnumChars < 150) {
+      if ($totalAlnumChars < 60) {
         return null;
       }
-      if ($avgPerPage < 40 && $totalAlnumChars < 500) {
+      if ($avgPerPage < 25 && $totalAlnumChars < 200) {
         return null;
       }
 
@@ -737,7 +1035,7 @@ class GeminiDocumentExtractorService
 
       return $combined;
     } catch (Throwable $exception) {
-      Log::info('Parser PDF lokal dilewati, beralih ke jalur Multimodal Gemini.', [
+      Log::info('Parser PDF lokal dilewati, beralih ke jalur Multimodal/OCR.', [
         'exception' => $exception->getMessage(),
       ]);
 
@@ -786,7 +1084,7 @@ class GeminiDocumentExtractorService
     $generationConfig = [
       'temperature' => 0.15,
       'topP' => 0.85,
-      'maxOutputTokens' => 4096,
+      'maxOutputTokens' => 3072,
       'responseMimeType' => 'application/json',
       'responseSchema' => $this->responseSchema(),
     ];
@@ -816,21 +1114,21 @@ class GeminiDocumentExtractorService
       }
     }
 
-    $parts[] = [
-      'text' => $userPrompt,
-    ];
+    $parts[] = ['text' => $userPrompt];
 
     return Http::withOptions([
       'force_ip_resolve' => 'v4',
       'version' => '1.1',
+      'decode_content' => true,
     ])
       ->withHeaders([
         'Content-Type' => 'application/json',
+        'Accept-Encoding' => 'gzip',
         'X-goog-api-key' => $apiKey,
         'Expect' => '',
       ])
       ->acceptJson()
-      ->connectTimeout(10)
+      ->connectTimeout(5)
       ->timeout($timeout)
       ->post($endpoint, [
         'system_instruction' => [
@@ -858,10 +1156,10 @@ Baca isi dokumen untuk bidang "{$categoryName}" dengan teliti, lalu susun menjad
 
 ATURAN PENGELOMPOKAN & KUALITAS:
 1. Jika dokumen singkat (1 topik/surat edaran), hasilkan tepat 1 butir utuh.
-2. Jika dokumen panjang (panduan/banyak poin/banyak tabel), kelompokkan poin yang serumpun menjadi 3 sampai 8 butir tematik yang jelas dan terstruktur (jangan memecah kalimat kecil menjadi butir terpisah).
-3. Pertahankan seluruh data penting secara akurat: kode mata kuliah, SKS, kuota kelas, syarat bimbingan/survei, jalur peminatan (Sem. 5 → Sem. 6 → Sem. 7), kelas pengulangan, tanggal, dan sanksi. JANGAN mengarang fakta di luar dokumen.
-4. Untuk daftar mata kuliah/tabel panjang, format rapi sebagai daftar poin "- " (contoh: "- 01070217 Pemrograman Berbasis Web Dasar (3 SKS)") tanpa mengulang kop surat atau header tabel.
-5. Gunakan Bahasa Indonesia lugas tanpa LaTeX ($, $$, \ge, \rightarrow), tanpa heading markdown (#, ##), dan tanpa code fence (```). Boleh gunakan simbol Unicode bersih (→, ≥, ≤, –).
+2. Jika dokumen panjang (panduan/banyak poin/banyak tabel), kelompokkan poin yang serumpun menjadi 3 sampai 8 butir tematik yang jelas dan terstruktur.
+3. Pertahankan seluruh data penting secara akurat: kode mata kuliah, SKS, kuota kelas, syarat, jalur peminatan, tanggal, dan ketentuan. JANGAN mengarang fakta di luar dokumen.
+4. Untuk daftar panjang, format rapi sebagai daftar poin "- " tanpa mengulang kop surat.
+5. Gunakan Bahasa Indonesia lugas tanpa LaTeX, tanpa heading markdown (#, ##), dan tanpa code fence (```).
 6. Field "detected_source": tulis nama dokumen/surat resmi singkat tanpa ekstensi file (maks. 100 karakter).
 PROMPT;
   }
@@ -881,14 +1179,12 @@ PROMPT;
     if (filled($sourceHint)) {
       $lines[] = 'Sumber pedoman: ' . trim((string) $sourceHint) . '.';
     }
-
     if (filled($focusNote)) {
       $lines[] = 'Fokus ekstraksi: ' . trim((string) $focusNote) . '.';
     }
-
     if ($extractedText !== null) {
       $lines[] = '';
-      $lines[] = 'ISI TEKS DOKUMEN PDF:';
+      $lines[] = 'ISI TEKS DOKUMEN:';
       $lines[] = $extractedText;
       $lines[] = '';
     }
@@ -903,27 +1199,15 @@ PROMPT;
     return [
       'type' => 'OBJECT',
       'properties' => [
-        'document_summary' => [
-          'type' => 'STRING',
-          'description' => 'Ringkasan singkat 1 kalimat isi dokumen.',
-        ],
-        'detected_source' => [
-          'type' => 'STRING',
-          'description' => 'Nama dokumen/surat resmi tanpa ekstensi .pdf/.jpg/.png (maks. 100 karakter).',
-        ],
+        'document_summary' => ['type' => 'STRING'],
+        'detected_source' => ['type' => 'STRING'],
         'items' => [
           'type' => 'ARRAY',
           'items' => [
             'type' => 'OBJECT',
             'properties' => [
-              'judul' => [
-                'type' => 'STRING',
-                'description' => 'Judul topik/aturan spesifik (maks. 140 karakter).',
-              ],
-              'konten' => [
-                'type' => 'STRING',
-                'description' => 'Isi padat, lengkap, dan akurat tanpa LaTeX. Boleh memakai daftar "- ".',
-              ],
+              'judul' => ['type' => 'STRING'],
+              'konten' => ['type' => 'STRING'],
             ],
             'required' => ['judul', 'konten'],
           ],
@@ -944,8 +1228,7 @@ PROMPT;
     string $categoryName
   ): array {
     $decoded = $this->decodeJsonSafely($rawText);
-    $hasItems = is_array($decoded) && is_array($decoded['items'] ?? null);
-    if (!$hasItems) {
+    if (!is_array($decoded) || !is_array($decoded['items'] ?? null)) {
       return [
         'success' => false,
         'error' => 'Format hasil ekstraksi AI tidak valid.',
@@ -989,10 +1272,7 @@ PROMPT;
       $judul = trim($this->formatter->sanitize((string) ($rawItem['judul'] ?? '')));
       $konten = trim($this->formatter->sanitize((string) ($rawItem['konten'] ?? '')));
 
-      if (mb_strlen($judul) < 4) {
-        continue;
-      }
-      if (mb_strlen($konten) < 10) {
+      if (mb_strlen($judul) < 4 || mb_strlen($konten) < 10) {
         continue;
       }
 
@@ -1129,7 +1409,7 @@ PROMPT;
       $num = (int) $numStr;
       $padLen = (strlen($numStr) > 1 && str_starts_with($numStr, '0')) ? strlen($numStr) : 0;
 
-      $key = $prefix . '|' . $separator;
+      $key = $prefix . '-' . $separator;
       if (!isset($groups[$key])) {
         $groups[$key] = [
           'prefix' => $prefix,
@@ -1153,7 +1433,7 @@ PROMPT;
       return null;
     }
 
-    usort($groups, function (array $a, array $b): int {
+    usort($groups, static function (array $a, array $b): int {
       if ($b['count'] !== $a['count']) {
         return $b['count'] <=> $a['count'];
       }
@@ -1208,8 +1488,7 @@ PROMPT;
     $words = array_values(array_filter($words));
 
     $firstWord = $words[0] ?? 'PEDOMAN';
-    $candidates = [];
-    $candidates[] = substr($firstWord, 0, 1);
+    $candidates = [substr($firstWord, 0, 1)];
 
     if (count($words) >= 2) {
       $candidates[] = substr($words[0], 0, 1) . substr($words[1], 0, 1);
@@ -1250,10 +1529,7 @@ PROMPT;
       $candidate = mb_substr($prefix . $separator . $numText, 0, 20);
       $nextNumber++;
 
-      if (isset($existingCodes[$candidate])) {
-        continue;
-      }
-      if (isset($usedInBatch[$candidate])) {
+      if (isset($existingCodes[$candidate]) || isset($usedInBatch[$candidate])) {
         continue;
       }
 
@@ -1307,9 +1583,69 @@ PROMPT;
     return null;
   }
 
+  private function applySmartCooldown(string $model, int $status, string $errorMessage): void
+  {
+    $low = strtolower($errorMessage);
+
+    if ($status === 429) {
+      if (str_contains($low, 'per day') || str_contains($low, 'free_tier_requests')) {
+        $this->markModelCooldown($model, 3600);
+        try {
+          Cache::put($this->dailyQuotaKey($model), true, now()->addMinutes(60));
+        } catch (Throwable) {
+        }
+
+        return;
+      }
+      $this->markModelCooldown($model, 180);
+
+      return;
+    }
+
+    if ($status === 404) {
+      $this->markModelCooldown($model, 21600);
+
+      return;
+    }
+
+    $this->markModelCooldown($model, 45);
+  }
+
+  private function isInCooldown(string $model): bool
+  {
+    try {
+      return Cache::has($this->cooldownKey($model));
+    } catch (Throwable) {
+      return false;
+    }
+  }
+
+  private function isDailyQuotaExhausted(string $model): bool
+  {
+    try {
+      return Cache::has($this->dailyQuotaKey($model));
+    } catch (Throwable) {
+      return false;
+    }
+  }
+
+  private function isNoThinkingConfig(string $model): bool
+  {
+    try {
+      return Cache::has($this->noThinkingConfigKey($model));
+    } catch (Throwable) {
+      return false;
+    }
+  }
+
   private function cooldownKey(string $model): string
   {
     return 'gemini_model_cooldown:' . md5($model);
+  }
+
+  private function dailyQuotaKey(string $model): string
+  {
+    return 'gemini_model_daily_429:' . md5($model);
   }
 
   private function noThinkingConfigKey(string $model): string
@@ -1322,7 +1658,6 @@ PROMPT;
     try {
       Cache::put($this->cooldownKey($model), true, now()->addSeconds($seconds));
     } catch (Throwable) {
-      // Abaikan bila driver cache sementara bermasalah
     }
   }
 
@@ -1331,15 +1666,15 @@ PROMPT;
     try {
       Cache::put($this->noThinkingConfigKey($model), true, now()->addDay());
     } catch (Throwable) {
-      // Abaikan bila driver cache sementara bermasalah
     }
   }
 
-  private function fail(string $message): array
+  private function fail(string $message, bool $needsClientOcr = false): array
   {
     return [
       'success' => false,
       'error' => $message,
+      'needs_client_ocr' => $needsClientOcr,
       'model_used' => null,
       'extraction_mode' => null,
       'duration_sec' => 0.0,

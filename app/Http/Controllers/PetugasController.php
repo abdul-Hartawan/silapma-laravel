@@ -511,6 +511,7 @@ class PetugasController extends Controller
                 'focus_note' => ['nullable', 'string', 'max:300'],
                 'ai_pages' => ['nullable', 'array', 'max:12'],
                 'ai_pages.*' => ['file', 'mimes:webp,jpg,jpeg,png', 'max:1024'],
+                'ocr_text' => ['nullable', 'string', 'max:60000'],
             ],
             [
                 'document.required' => 'Silakan pilih file PDF atau gambar (JPG/PNG) terlebih dahulu.',
@@ -664,7 +665,8 @@ class PetugasController extends Controller
             $data['source_hint'] ?? null,
             $data['focus_note'] ?? null,
             (int) $user->id_kategori,
-            $preRenderedPages
+            $preRenderedPages,
+            $data['ocr_text'] ?? null
         );
 
         if (!$result['success']) {
@@ -672,6 +674,7 @@ class PetugasController extends Controller
 
             return response()->json([
                 'message' => $result['error'] ?? 'AI gagal mengekstrak isi dokumen.',
+                'needs_client_ocr' => (bool) ($result['needs_client_ocr'] ?? false),
             ], 422);
         }
 
