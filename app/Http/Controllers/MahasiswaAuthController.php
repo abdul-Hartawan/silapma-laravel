@@ -11,6 +11,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Log;
 use Illuminate\View\View;
 
 class MahasiswaAuthController extends Controller
@@ -261,18 +262,32 @@ class MahasiswaAuthController extends Controller
     private function sendOtpEmail(Mahasiswa $user, string $otp, string $purpose): void
     {
         $isRegistration = $purpose === 'registration';
+        $recipientEmail = $user->email;
+        $recipientName = $user->nama_mhs;
+        $subject = $isRegistration ? 'Verifikasi Akun SILAPMA' : 'Reset Password SILAPMA';
+        $heading = $isRegistration ? 'Verifikasi akun mahasiswa' : 'Verifikasi reset password';
+        $intro = $isRegistration
+            ? 'Gunakan kode OTP berikut untuk menyelesaikan verifikasi akun SILAPMA Anda.'
+            : 'Gunakan kode OTP berikut untuk melanjutkan proses pembuatan password baru.';
 
-        Mail::send('emails.otp', [
-            'subject' => $isRegistration ? 'Verifikasi Akun SILAPMA' : 'Reset Password SILAPMA',
-            'heading' => $isRegistration ? 'Verifikasi akun mahasiswa' : 'Verifikasi reset password',
-            'recipientName' => $user->nama_mhs,
-            'intro' => $isRegistration
-                ? 'Gunakan kode OTP berikut untuk menyelesaikan verifikasi akun SILAPMA Anda.'
-                : 'Gunakan kode OTP berikut untuk melanjutkan proses pembuatan password baru.',
-            'otp' => $otp,
-            'expiresIn' => 10,
-        ], function ($message) use ($user, $isRegistration): void {
-            $message->to($user->email)->subject($isRegistration ? 'Verifikasi Akun SILAPMA' : 'Reset Password SILAPMA');
+        defer(function () use ($recipientEmail, $recipientName, $subject, $heading, $intro, $otp): void {
+            try {
+                Mail::send('emails.otp', [
+                    'subject' => $subject,
+                    'heading' => $heading,
+                    'recipientName' => $recipientName,
+                    'intro' => $intro,
+                    'otp' => $otp,
+                    'expiresIn' => 10,
+                ], function ($message) use ($recipientEmail, $subject): void {
+                    $message->to($recipientEmail)->subject($subject);
+                });
+            } catch (\Throwable $e) {
+                Log::error('Gagal mengirim email OTP registrasi', [
+                    'email' => $recipientEmail,
+                    'error' => $e->getMessage(),
+                ]);
+            }
         });
     }
 

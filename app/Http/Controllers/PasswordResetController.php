@@ -8,7 +8,9 @@ use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Log;
 use Illuminate\View\View;
+
 
 class PasswordResetController extends Controller
 {
@@ -47,15 +49,27 @@ class PasswordResetController extends Controller
 
         $otp = $tokens->issue($user, 'mahasiswa', 'password_reset');
 
-        Mail::send('emails.otp', [
-            'subject' => 'Reset Password SILAPMA',
-            'heading' => 'Verifikasi reset password',
-            'recipientName' => $user->nama_mhs,
-            'intro' => 'Gunakan kode OTP berikut untuk melanjutkan proses pembuatan password baru.',
-            'otp' => $otp,
-            'expiresIn' => 10,
-        ], function ($message) use ($user): void {
-            $message->to($user->email)->subject('Reset Password SILAPMA');
+        $recipientEmail = $user->email;
+        $recipientName = $user->nama_mhs;
+
+        defer(function () use ($recipientEmail, $recipientName, $otp): void {
+            try {
+                Mail::send('emails.otp', [
+                    'subject' => 'Reset Password SILAPMA',
+                    'heading' => 'Verifikasi reset password',
+                    'recipientName' => $recipientName,
+                    'intro' => 'Gunakan kode OTP berikut untuk melanjutkan proses pembuatan password baru.',
+                    'otp' => $otp,
+                    'expiresIn' => 10,
+                ], function ($message) use ($recipientEmail): void {
+                    $message->to($recipientEmail)->subject('Reset Password SILAPMA');
+                });
+            } catch (\Throwable $e) {
+                Log::error('Gagal mengirim email OTP reset password', [
+                    'email' => $recipientEmail,
+                    'error' => $e->getMessage(),
+                ]);
+            }
         });
 
         session([
