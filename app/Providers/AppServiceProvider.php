@@ -4,6 +4,8 @@ namespace App\Providers;
 
 use Illuminate\Support\ServiceProvider;
 use Illuminate\Support\Facades\URL;
+use App\Mail\Transport\GoogleAppsScriptTransport;
+use Illuminate\Support\Facades\Mail;
 
 class AppServiceProvider extends ServiceProvider
 {
@@ -23,5 +25,12 @@ class AppServiceProvider extends ServiceProvider
         if ($this->app->environment('production')) {
             URL::forceScheme('https');
         }
+
+        Mail::extend('gas', function (array $config = []) {
+            return new GoogleAppsScriptTransport(
+                (string) ($config['url'] ?? ''),
+                (string) ($config['token'] ?? '')
+            );
+        });
     }
 }

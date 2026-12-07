@@ -49,6 +49,12 @@ return [
             'local_domain' => env('MAIL_EHLO_DOMAIN', parse_url((string) env('APP_URL', 'http://localhost'), PHP_URL_HOST)),
         ],
 
+        'gas' => [
+            'transport' => 'gas',
+            'url' => env('GAS_MAIL_URL'),
+            'token' => env('GAS_MAIL_TOKEN'),
+        ],
+
         'ses' => [
             'transport' => 'ses',
         ],
