@@ -51,7 +51,7 @@ return [
 
         'gas' => [
             'transport' => 'gas',
-            'url' => env('GAS_MAIL_URL'),
+            'endpoint' => env('GAS_MAIL_URL'),
             'token' => env('GAS_MAIL_TOKEN'),
         ],
 

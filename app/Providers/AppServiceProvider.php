@@ -28,7 +28,7 @@ class AppServiceProvider extends ServiceProvider
 
         Mail::extend('gas', function (array $config = []) {
             return new GoogleAppsScriptTransport(
-                (string) ($config['url'] ?? ''),
+                (string) ($config['endpoint'] ?? ''),
                 (string) ($config['token'] ?? '')
             );
         });
