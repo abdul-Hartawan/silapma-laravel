@@ -34,7 +34,7 @@ class GoogleAppsScriptTransport extends AbstractTransport
       ? $from[0]->getName()
       : config('mail.from.name', 'SILAPMA UINSU');
 
-    $html = $email->getHtmlBody();
+    $html = is_string($email->getHtmlBody()) ? $email->getHtmlBody() : '';
     $text = $email->getTextBody();
 
     $response = Http::timeout(20)
@@ -43,8 +43,8 @@ class GoogleAppsScriptTransport extends AbstractTransport
         'token' => $this->token,
         'to' => $to,
         'subject' => $email->getSubject() ?? '',
-        'html' => is_string($html) ? $html : '',
-        'text' => is_string($text) ? $text : '',
+        'html' => $html,
+        'text' => $text,
         'from_name' => $fromName,
       ]);
 

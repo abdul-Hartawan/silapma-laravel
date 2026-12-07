@@ -11,8 +11,9 @@ use Throwable;
 class PetugasReportAiSummaryService
 {
   private const CACHE_TTL_HOURS = 12;
-  private const MAX_SAMPLE_ROWS = 40;
-  private const REQUEST_TIMEOUT_SEC = 35;
+  private const FALLBACK_CACHE_MINUTES = 15;
+  private const MAX_SAMPLE_ROWS = 20;
+  private const REQUEST_TIMEOUT_SEC = 12;
   private const MAX_SUMMARY_CHARS = 1950;
 
   public function __construct(
@@ -21,12 +22,20 @@ class PetugasReportAiSummaryService
 
   public function isConfigured(): bool
   {
+    // Tetap true selama fitur aktif (didukung Gemini API + Hybrid Local Analytical Fallback)
+    return true;
+  }
+
+  public function isGeminiReady(): bool
+  {
     return (bool) config('services.gemini.enabled', false)
       && filled(config('services.gemini.api_key'))
       && count($this->configuredModels()) > 0;
   }
 
   /**
+   * Mengurutkan model tercepat (flash-lite -> flash-latest -> flash -> lainnya) di urutan paling atas.
+   *
    * @return array<int, string>
    */
   public function configuredModels(): array
@@ -36,7 +45,28 @@ class PetugasReportAiSummaryService
       return [];
     }
 
-    return array_values(array_unique(array_filter(array_map('trim', $models))));
+    $clean = array_values(array_unique(array_filter(array_map('trim', $models))));
+
+    usort($clean, static function (string $a, string $b): int {
+      $rank = static function (string $m): int {
+        $low = strtolower($m);
+        if (str_contains($low, 'flash-lite')) {
+          return 0;
+        }
+        if (str_contains($low, 'flash-latest')) {
+          return 1;
+        }
+        if (str_contains($low, 'flash')) {
+          return 2;
+        }
+
+        return 3;
+      };
+
+      return $rank($a) <=> $rank($b);
+    });
+
+    return $clean;
   }
 
   /**
@@ -143,7 +173,7 @@ class PetugasReportAiSummaryService
 
   /**
    * Menghasilkan Ringkasan Eksekutif AI untuk Laporan 1 (Pengaduan Bidang)
-   * atau Laporan 2 (Konsultasi Chatbot AI Bidang).
+   * atau Laporan 2 (Konsultasi Chatbot AI Bidang) secara cepat & anti-error.
    *
    * @param  array<string, mixed>  $reportData
    * @param  array{preset: string, start_date: string|null, end_date: string|null, label: string, cache_key: string}  $period
@@ -184,11 +214,61 @@ class PetugasReportAiSummaryService
       );
     }
 
-    if (!$this->isConfigured()) {
-      return $this->fail('Layanan Gemini AI belum aktif. Periksa konfigurasi GEMINI_API_KEY di file .env.');
+    $startedAt = microtime(true);
+
+    // Jika Gemini tidak dikonfigurasi atau semua model sedang cooldown kuota harian (429),
+    // langsung jalankan Analisis Lokal Instan (< 0.05 detik) tanpa membuang waktu menunggu API.
+    if (!$this->isGeminiReady()) {
+      return $this->buildAndCacheLocalFallback(
+        $type,
+        $kategoriId,
+        $kategoriName,
+        $period,
+        $reportData,
+        $statusFilter,
+        $cacheKey,
+        $startedAt,
+        'Konfigurasi Gemini API nonaktif.'
+      );
     }
 
-    $startedAt = microtime(true);
+    $models = $this->configuredModels();
+    $healthyModels = array_values(array_filter(
+      $models,
+      fn(string $model): bool => !$this->isInCooldown($model)
+    ));
+
+    if ($healthyModels === []) {
+      $nonDailyExhausted = array_values(array_filter(
+        $models,
+        fn(string $model): bool => !$this->isDailyQuotaExhausted($model)
+      ));
+
+      if ($nonDailyExhausted === []) {
+        Log::info('Seluruh model Gemini sedang cooldown kuota harian, menyusun ringkasan laporan secara lokal.', [
+          'type' => $type,
+          'kategori_id' => $kategoriId,
+        ]);
+
+        return $this->buildAndCacheLocalFallback(
+          $type,
+          $kategoriId,
+          $kategoriName,
+          $period,
+          $reportData,
+          $statusFilter,
+          $cacheKey,
+          $startedAt,
+          'Seluruh model sedang cooldown kuota harian (HTTP 429).'
+        );
+      }
+
+      $modelsToTry = array_slice($nonDailyExhausted, 0, 1);
+    } else {
+      // Maksimal 2 model sehat per permintaan agar total latensi selalu singkat
+      $modelsToTry = array_slice($healthyModels, 0, 2);
+    }
+
     $systemInstruction = $type === 'complaints'
       ? $this->buildComplaintsSystemInstruction($kategoriName)
       : $this->buildChatbotSystemInstruction($kategoriName);
@@ -199,20 +279,11 @@ class PetugasReportAiSummaryService
 
     $baseUrl = rtrim((string) config('services.gemini.base_url'), '/');
     $apiKey = (string) config('services.gemini.api_key');
-
-    $models = $this->configuredModels();
-    $healthyModels = array_values(array_filter(
-      $models,
-      fn(string $model): bool => !Cache::has($this->cooldownKey($model))
-    ));
-    $modelsToTry = $healthyModels !== [] ? $healthyModels : $models;
-
     $lastFailureReason = 'Tidak ada model Gemini yang merespons.';
-    $quotaHitCount = 0;
 
     foreach ($modelsToTry as $model) {
       $endpoint = "{$baseUrl}/{$model}:generateContent";
-      $disableThinking = !Cache::has($this->noThinkingConfigKey($model));
+      $disableThinking = !$this->isNoThinkingConfig($model);
 
       try {
         $response = $this->sendGeminiRequest(
@@ -248,28 +319,21 @@ class PetugasReportAiSummaryService
             'type' => $type,
             'model' => $model,
             'http_status' => $status,
-            'message' => mb_substr($errorMessage, 0, 260),
+            'message' => mb_substr($errorMessage, 0, 220),
           ]);
 
           if ($status === 400 && str_contains(strtoupper($errorMessage), 'API_KEY_INVALID')) {
             break;
           }
 
-          if ($status === 429 || $status === 404) {
-            if ($status === 429) {
-              $quotaHitCount++;
-            }
-            $this->markModelCooldown($model, 600);
-          } else {
-            $this->markModelCooldown($model, 90);
-          }
-
+          $this->applySmartCooldown($model, $status, $errorMessage);
           continue;
         }
 
         $rawText = $this->extractCandidateText($response->json());
         if ($rawText === '') {
           $lastFailureReason = "Model {$model} mengembalikan respons kosong.";
+          $this->markModelCooldown($model, 45);
           continue;
         }
 
@@ -301,7 +365,7 @@ class PetugasReportAiSummaryService
           'edited_at' => null,
           'edited_at_label' => null,
           'edited_by' => null,
-          'sample_count' => min(count($rows), self::MAX_SAMPLE_ROWS),
+          'sample_count' => count($rows),
         ];
 
         Cache::put($cacheKey, $resultData, now()->addHours(self::CACHE_TTL_HOURS));
@@ -327,65 +391,631 @@ class PetugasReportAiSummaryService
           'model' => $model,
           'exception' => $exception->getMessage(),
         ]);
-        $this->markModelCooldown($model, 90);
+        $this->markModelCooldown($model, 45);
         continue;
       }
     }
 
-    Log::error('Seluruh model Gemini gagal membuat ringkasan laporan.', [
+    // Semua model Gemini gagal/sibuk → aktifkan Analisis Lokal Deterministik agar petugas tidak pernah menemui error
+    Log::warning('Seluruh model Gemini sedang tidak tersedia, menyusun Ringkasan Eksekutif via Analisis Lokal.', [
       'type' => $type,
       'kategori_id' => $kategoriId,
       'models_tried' => $modelsToTry,
-      'last_failure' => $lastFailureReason,
+      'last_failure' => mb_substr($lastFailureReason, 0, 240),
     ]);
 
-    if ($quotaHitCount > 0 && $quotaHitCount === count($modelsToTry)) {
-      return $this->fail(
-        'Kuota Gemini API sedang mencapai batas sementara (HTTP 429). Silakan tunggu beberapa menit lalu coba buat ringkasan kembali.'
-      );
-    }
-
-    return $this->fail(
-      'Gagal menyusun ringkasan AI saat ini. Pastikan koneksi internet stabil lalu coba klik ulang.'
+    return $this->buildAndCacheLocalFallback(
+      $type,
+      $kategoriId,
+      $kategoriName,
+      $period,
+      $reportData,
+      $statusFilter,
+      $cacheKey,
+      $startedAt,
+      $lastFailureReason
     );
   }
+
+    // =========================================================================
+    // HYBRID LOCAL ANALYTICAL FALLBACK (BERBASIS DATA NYATA, 2 PARAGRAF, ANONIM)
+    // =========================================================================
+
+  /**
+   * @param  array{preset: string, start_date: string|null, end_date: string|null, label: string, cache_key: string}  $period
+   * @param  array<string, mixed>  $reportData
+   * @return array{success: bool, error: string|null, from_cache: bool, data: array<string, mixed>}
+   */
+  private function buildAndCacheLocalFallback(
+    string $type,
+    int $kategoriId,
+    string $kategoriName,
+    array $period,
+    array $reportData,
+    ?string $statusFilter,
+    string $cacheKey,
+    float $startedAt,
+    string $reason
+  ): array {
+    $rows = is_array($reportData['rows'] ?? null) ? $reportData['rows'] : [];
+    $analysis = $type === 'complaints'
+      ? $this->buildLocalComplaintsAnalysis($kategoriName, $period['label'], $statusFilter, $reportData)
+      : $this->buildLocalChatbotAnalysis($kategoriName, $period['label'], $reportData);
+
+    $now = Carbon::now();
+    $durationSec = max(0.01, round(microtime(true) - $startedAt, 2));
+
+    $resultData = [
+      'type' => $type,
+      'kategori_id' => $kategoriId,
+      'kategori_name' => $kategoriName,
+      'period_label' => $period['label'],
+      'period_cache_key' => $period['cache_key'],
+      'status_filter' => $statusFilter,
+      'ringkasan_umum' => $analysis['ringkasan_umum'],
+      'pola_dominan' => $analysis['pola_dominan'],
+      'rekomendasi_tindak_lanjut' => $analysis['rekomendasi_tindak_lanjut'],
+      'model_used' => 'Analisis Lokal SILAPMA (Mode Cadangan)',
+      'duration_sec' => $durationSec,
+      'generated_at' => $now->format('Y-m-d H:i:s'),
+      'generated_at_label' => $this->formatIndoDateTime($now),
+      'is_edited' => false,
+      'edited_at' => null,
+      'edited_at_label' => null,
+      'edited_by' => null,
+      'sample_count' => count($rows),
+    ];
+
+    // Simpan cache lebih singkat (15 menit) agar mudah beralih kembali ke Gemini saat kuota/server pulih
+    Cache::put($cacheKey, $resultData, now()->addMinutes(self::FALLBACK_CACHE_MINUTES));
+
+    Log::info('Ringkasan eksekutif laporan berhasil disusun melalui Analisis Lokal SILAPMA.', [
+      'type' => $type,
+      'kategori_id' => $kategoriId,
+      'duration_sec' => $durationSec,
+      'reason' => mb_substr($reason, 0, 160),
+    ]);
+
+    return [
+      'success' => true,
+      'error' => null,
+      'from_cache' => false,
+      'data' => $resultData,
+    ];
+  }
+
+  /**
+   * Menyusun Ringkasan Eksekutif 2 paragraf + Pola Dominan + Rekomendasi Konkret
+   * untuk Laporan 1 (Pengaduan Bidang) langsung dari statistik dan tiket anonim nyata.
+   *
+   * @param  array<string, mixed>  $reportData
+   * @return array{
+   *     ringkasan_umum: string,
+   *     pola_dominan: array<int, array{judul: string, uraian: string}>,
+   *     rekomendasi_tindak_lanjut: array<int, array{aksi: string, solusi: string, prioritas: string}>
+   * }
+   */
+  private function buildLocalComplaintsAnalysis(
+    string $kategoriName,
+    string $periodLabel,
+    ?string $statusFilter,
+    array $reportData
+  ): array {
+    $kpis = is_array($reportData['kpis'] ?? null) ? $reportData['kpis'] : [];
+    $rows = is_array($reportData['rows'] ?? null) ? $reportData['rows'] : [];
+    $openTickets = is_array($reportData['oldest_open_tickets'] ?? null) ? $reportData['oldest_open_tickets'] : [];
+    $workloads = is_array($reportData['charts']['petugas_workload'] ?? null) ? $reportData['charts']['petugas_workload'] : [];
+
+    $total = (int) ($kpis['total'] ?? count($rows));
+    $selesai = (int) ($kpis['selesai'] ?? 0);
+    $diproses = (int) ($kpis['diproses'] ?? 0);
+    $pending = (int) ($kpis['pending'] ?? 0);
+    $tidakValid = (int) ($kpis['tidak_valid'] ?? 0);
+    $backlog = (int) ($kpis['active_backlog'] ?? ($pending + $diproses));
+    $completionRate = (float) ($kpis['completion_rate'] ?? 0.0);
+    $invalidRate = (float) ($kpis['invalid_rate'] ?? 0.0);
+    $evidencePct = (float) ($kpis['with_evidence_pct'] ?? 0.0);
+    $avgSla = $kpis['avg_sla_days'] ?? null;
+    $medianSla = $kpis['median_sla_days'] ?? null;
+
+    $slaPhrase = $avgSla !== null
+      ? sprintf(
+        'Rata-rata waktu penyelesaian (SLA) tercatat %s hari dengan median %s hari, sementara kelengkapan berkas bukti lampiran mencapai %s%%.',
+        $this->fmtNum($avgSla),
+        $this->fmtNum($medianSla ?? $avgSla),
+        $this->fmtNum($evidencePct)
+      )
+      : sprintf(
+        'Belum terdapat catatan SLA penyelesaian final pada cakupan ini, sedangkan kelengkapan berkas bukti lampiran tercatat sebesar %s%%.',
+        $this->fmtNum($evidencePct)
+      );
+
+    $filterNote = $statusFilter ? ' (terfilter pada status ' . str_replace('_', ' ', $statusFilter) . ')' : '';
+
+    // Paragraf 1: Gambaran Umum & Capaian Metrik
+    $paragraf1 = sprintf(
+      'Pada periode %s%s, Bidang %s menerima total %d pengaduan mahasiswa secara anonim dengan tingkat penyelesaian mencapai %s%% dari seluruh tiket valid (%d selesai, %d sedang diproses, %d masih menunggu verifikasi, dan %d dinyatakan tidak valid). Saat ini masih terdapat %d tiket aktif (backlog) yang memerlukan pemantauan intensif dari tim petugas bidang. %s',
+      $periodLabel,
+      $filterNote,
+      $kategoriName,
+      $total,
+      $this->fmtNum($completionRate),
+      $selesai,
+      $diproses,
+      $pending,
+      $tidakValid,
+      $backlog,
+      $slaPhrase
+    );
+
+    // Deteksi tema/klaster masalah dominan dari judul + isi tiket anonim
+    $themeClusters = $this->clusterComplaintThemes($rows, $kategoriName);
+    $topTheme = $themeClusters[0] ?? null;
+    $oldestOpen = $openTickets[0] ?? null;
+
+    $readinessEval = match (true) {
+      $completionRate >= 80 && $backlog <= 2 => 'kinerja penyelesaian petugas bidang sudah berjalan sangat responsif dan terkendali',
+      $completionRate >= 50 => 'efektivitas penanganan petugas berada pada kategori cukup baik namun masih perlu percepatan pada antrean aktif',
+      default => 'tingkat ketuntasan penanganan masih perlu didorong secara signifikan guna mengurangi penumpukan antrean laporan',
+    };
+
+    $oldestPhrase = $oldestOpen
+      ? sprintf(
+        'Kendala paling mendesak yang perlu segera ditindaklanjuti adalah penyelesaian tiket tertahan terlama yakni %s ("%s", %s).',
+        $oldestOpen['kode_tiket'],
+        $this->shortStr((string) $oldestOpen['judul'], 70),
+        $oldestOpen['durasi_label']
+      )
+      : 'Seluruh tiket aktif pada periode ini telah tertangani tanpa ada antrean kritis yang tertahan.';
+
+    $themePhrase = $topTheme
+      ? sprintf(
+        'Secara substantif, keluhan mahasiswa paling banyak berpusat pada isu %s (%d tiket, seperti %s).',
+        mb_strtolower($topTheme['judul'], 'UTF-8'),
+        $topTheme['count'],
+        implode(', ', array_slice($topTheme['codes'], 0, 3))
+      )
+      : sprintf('Laporan yang masuk pada Bidang %s tersebar pada beberapa kebutuhan administratif dan layanan harian mahasiswa.', $kategoriName);
+
+    // Paragraf 2: Kesimpulan Detail
+    $paragraf2 = sprintf(
+      'Berdasarkan sintesis menyeluruh atas seluruh tiket masuk, %s Dari sisi operasional, %s. %s Ke depan, prioritas perbaikan Bidang %s perlu difokuskan pada percepatan verifikasi awal tiket pending, penyeragaman standar tanggapan resmi petugas, serta pembaruan informasi FAQ dan pedoman layanan pada topik yang paling sering dikeluhkan.',
+      $themePhrase,
+      $readinessEval,
+      $oldestPhrase,
+      $kategoriName
+    );
+
+    // Susun 3-4 Pola Dominan berbasis data aktual
+    $polaDominan = [];
+    foreach (array_slice($themeClusters, 0, 2) as $cluster) {
+      $sampleCodes = implode(', ', array_slice($cluster['codes'], 0, 4));
+      $polaDominan[] = [
+        'judul' => $cluster['judul'],
+        'uraian' => sprintf(
+          'Tercatat %d pengaduan (%s%% dari total periode) yang berkaitan dengan %s, antara lain pada tiket %s.',
+          $cluster['count'],
+          $this->fmtNum($total > 0 ? round(($cluster['count'] / $total) * 100, 1) : 0),
+          mb_strtolower($cluster['desc'], 'UTF-8'),
+          $sampleCodes
+        ),
+      ];
+    }
+
+    if ($backlog > 0) {
+      $openCodes = implode(', ', array_map(static fn(array $t): string => (string) $t['kode_tiket'], array_slice($openTickets, 0, 4)));
+      $polaDominan[] = [
+        'judul' => 'Antrean Tiket Aktif (Backlog) Memerlukan Tindak Lanjut',
+        'uraian' => sprintf(
+          'Terdapat %d tiket belum final (%d pending dan %d diproses)%s dengan rata-rata waktu tunggu %s hari.',
+          $backlog,
+          $pending,
+          $diproses,
+          $openCodes !== '' ? " termasuk {$openCodes}" : '',
+          $this->fmtNum($kpis['avg_wait_days'] ?? 0)
+        ),
+      ];
+    } else {
+      $polaDominan[] = [
+        'judul' => 'Ketuntasan Penanganan Antrean Operasional',
+        'uraian' => sprintf(
+          'Tidak ditemukan antrean tiket terbuka pada periode ini; sebanyak %d tiket telah diselesaikan dengan rata-rata SLA %s hari.',
+          $selesai,
+          $avgSla !== null ? $this->fmtNum($avgSla) : '0'
+        ),
+      ];
+    }
+
+    if ($tidakValid > 0) {
+      $polaDominan[] = [
+        'judul' => 'Proporsi Laporan Tidak Valid dan Kebutuhan Edukasi Pelaporan',
+        'uraian' => sprintf(
+          'Sebanyak %d laporan (%s%%) berstatus tidak valid, yang mengindikasikan masih adanya tiket duplikat, salah sasaran bidang, atau belum melampirkan uraian dan bukti pendukung memadai.',
+          $tidakValid,
+          $this->fmtNum($invalidRate)
+        ),
+      ];
+    } else {
+      $topStaff = $workloads[0] ?? null;
+      $polaDominan[] = [
+        'judul' => 'Kepatuhan Bukti Pendukung & Distribusi Penanganan',
+        'uraian' => sprintf(
+          'Sebanyak %s%% pelapor telah menyertakan lampiran bukti pendukung%s, sehingga mempercepat proses verifikasi faktual oleh petugas bidang.',
+          $this->fmtNum($evidencePct),
+          $topStaff ? sprintf(' dan penanganan tertinggi ditangani oleh %s (%d tiket)', $topStaff['nama'], (int) $topStaff['total_ditangani']) : ''
+        ),
+      ];
+    }
+
+    // Susun 3-4 Rekomendasi Tindak Lanjut Konkret
+    $rekomendasi = [];
+    if ($backlog > 0) {
+      $focusTickets = implode(', ', array_map(static fn(array $t): string => (string) $t['kode_tiket'], array_slice($openTickets, 0, 3)));
+      $rekomendasi[] = [
+        'aksi' => 'Percepatan Penyelesaian Antrean Pending & Diproses',
+        'solusi' => sprintf(
+          'Prioritaskan verifikasi harian pada %d tiket aktif (%s) dengan target perubahan status dari pending ke diproses maksimal 1x24 jam agar durasi tunggu tidak meningkat.',
+          $backlog,
+          $focusTickets !== '' ? $focusTickets : 'antrean terlama'
+        ),
+        'prioritas' => 'Tinggi',
+      ];
+    } else {
+      $rekomendasi[] = [
+        'aksi' => 'Pertahankan Target SLA & Standar Respons Cepat',
+        'solusi' => sprintf(
+          'Jaga ritme verifikasi harian Bidang %s agar seluruh laporan baru tetap selesai tepat waktu dengan catatan tanggapan yang formal dan solutif.',
+          $kategoriName
+        ),
+        'prioritas' => 'Normal',
+      ];
+    }
+
+    if ($topTheme !== null) {
+      $rekomendasi[] = [
+        'aksi' => 'Pengayaan FAQ & Basis Pengetahuan AI pada Isu Dominan',
+        'solusi' => sprintf(
+          'Tambahkan panduan prosedural dan butir Basis Pengetahuan AI khusus mengenai %s sehingga pertanyaan berulang mahasiswa dapat terselesaikan secara mandiri sebelum menjadi tiket pengaduan.',
+          mb_strtolower($topTheme['judul'], 'UTF-8')
+        ),
+        'prioritas' => $topTheme['count'] >= 3 ? 'Tinggi' : 'Sedang',
+      ];
+    }
+
+    if ($evidencePct < 70 || $tidakValid > 0) {
+      $rekomendasi[] = [
+        'aksi' => 'Sosialisasi Standar Kelengkapan Bukti & Ketepatan Bidang',
+        'solusi' => sprintf(
+          'Perjelas panduan format bukti lampiran (tangkapan layar portal/slip resmi) pada FAQ Bidang %s untuk meningkatkan kelengkapan bukti dari %s%% dan menekan laporan tidak valid.',
+          $kategoriName,
+          $this->fmtNum($evidencePct)
+        ),
+        'prioritas' => 'Sedang',
+      ];
+    }
+
+    $rekomendasi[] = [
+      'aksi' => 'Evaluasi Berkala Kualitas Tanggapan & Distribusi Beban Petugas',
+      'solusi' => sprintf(
+        'Lakukan review mingguan atas arsip tanggapan petugas Bidang %s untuk memastikan seluruh solusi terstandar, mudah dipahami mahasiswa, dan beban penanganan merata antar petugas.',
+        $kategoriName
+      ),
+      'prioritas' => 'Normal',
+    ];
+
+    return [
+      'ringkasan_umum' => mb_substr("{$paragraf1}\n\n{$paragraf2}", 0, self::MAX_SUMMARY_CHARS),
+      'pola_dominan' => array_slice($polaDominan, 0, 4),
+      'rekomendasi_tindak_lanjut' => array_slice($rekomendasi, 0, 4),
+    ];
+  }
+
+  /**
+   * Menyusun Ringkasan Eksekutif 2 paragraf + Pola Dominan + Rekomendasi Konkret
+   * untuk Laporan 2 (Konsultasi Chatbot AI Bidang) dari statistik dan log anonim nyata.
+   *
+   * @param  array<string, mixed>  $reportData
+   * @return array{
+   *     ringkasan_umum: string,
+   *     pola_dominan: array<int, array{judul: string, uraian: string}>,
+   *     rekomendasi_tindak_lanjut: array<int, array{aksi: string, solusi: string, prioritas: string}>
+   * }
+   */
+  private function buildLocalChatbotAnalysis(
+    string $kategoriName,
+    string $periodLabel,
+    array $reportData
+  ): array {
+    $kpis = is_array($reportData['kpis'] ?? null) ? $reportData['kpis'] : [];
+    $rows = is_array($reportData['rows'] ?? null) ? $reportData['rows'] : [];
+    $topCitations = is_array($reportData['charts']['top_citations'] ?? null) ? $reportData['charts']['top_citations'] : [];
+    $gaps = is_array($reportData['knowledge_gaps'] ?? null) ? $reportData['knowledge_gaps'] : [];
+
+    $totalTurns = (int) ($kpis['total_turns'] ?? count($rows));
+    $totalSessions = (int) ($kpis['total_sessions'] ?? 0);
+    $deflectionCount = (int) ($kpis['deflection_count'] ?? 0);
+    $deflectionRate = (float) ($kpis['deflection_rate'] ?? 0.0);
+    $escalatedCount = (int) ($kpis['escalated_count'] ?? 0);
+    $escalationRate = (float) ($kpis['escalation_rate'] ?? 0.0);
+    $citationCoverage = (float) ($kpis['citation_coverage_rate'] ?? 0.0);
+    $gapCount = (int) ($kpis['knowledge_gap_count'] ?? count($gaps));
+
+    // Paragraf 1: Gambaran Umum Aktivitas Chatbot & Metrik Defleksi
+    $paragraf1 = sprintf(
+      'Sepanjang periode %s, Asisten AI SILAPMA pada Bidang %s melayani %d pertanyaan mahasiswa yang tersebar dalam %d sesi konsultasi anonim. Tingkat penyelesaian mandiri (defleksi AI) mencapai %s%% (%d pertanyaan tuntas tanpa perlu membuat tiket pengaduan), sementara %d pertanyaan (%s%%) diarahkan untuk eskalasi ke petugas resmi. Adapun cakupan jawaban yang menyertakan rujukan pedoman atau FAQ resmi tercatat sebesar %s%% dengan %d temuan celah pengetahuan.',
+      $periodLabel,
+      $kategoriName,
+      $totalTurns,
+      $totalSessions,
+      $this->fmtNum($deflectionRate),
+      $deflectionCount,
+      $escalatedCount,
+      $this->fmtNum($escalationRate),
+      $this->fmtNum($citationCoverage),
+      $gapCount
+    );
+
+    $topCite = $topCitations[0] ?? null;
+    $topCitePhrase = $topCite
+      ? sprintf('Topik yang paling banyak dicari mahasiswa merujuk pada %s (%d kali dirujuk).', $topCite['label'], (int) $topCite['count'])
+      : sprintf('Pertanyaan mahasiswa pada Bidang %s mencakup beragam prosedur layanan dan aturan akademik harian.', $kategoriName);
+
+    $effEval = $deflectionRate >= 75
+      ? 'efektivitas Basis Pengetahuan saat ini tergolong kuat dalam mengurangi antrean pertanyaan berulang ke petugas'
+      : 'efektivitas defleksi Basis Pengetahuan masih perlu ditingkatkan agar lebih banyak pertanyaan dasar dapat tuntas di chatbot';
+
+    $gapPhrase = $gapCount > 0 || $escalatedCount > 0
+      ? sprintf('Namun demikian, masih terdapat %d pertanyaan tanpa rujukan pedoman dan %d eskalasi kasus yang menunjukkan perlunya penambahan butir aturan baru pada topik di luar cakupan pedoman aktif.', $gapCount, $escalatedCount)
+      : 'Seluruh pertanyaan pada periode ini telah tertangani dengan baik sesuai rujukan pedoman aktif yang tersedia.';
+
+    // Paragraf 2: Kesimpulan Detail Konsultasi AI
+    $paragraf2 = sprintf(
+      'Secara keseluruhan, %s Hal ini membuktikan bahwa %s. %s Prioritas penguatan layanan informasi Bidang %s adalah mengaudit secara berkala pertanyaan yang belum memiliki rujukan, melengkapi butir pedoman atau FAQ resmi untuk kasus yang sering dieskalasi, serta menjaga konsistensi rujukan agar jawaban chatbot selalu akurat dan dapat dipertanggungjawabkan.',
+      $topCitePhrase,
+      $effEval,
+      $gapPhrase,
+      $kategoriName
+    );
+
+    // Susun 3-4 Pola Dominan
+    $polaDominan = [];
+    if ($topCitations !== []) {
+      $citeSummary = implode('; ', array_map(
+        static fn(array $c): string => "{$c['code']} ({$c['count']}x)",
+        array_slice($topCitations, 0, 4)
+      ));
+      $polaDominan[] = [
+        'judul' => 'Dominasi Rujukan Pedoman Inti Layanan',
+        'uraian' => sprintf(
+          'Rujukan yang paling aktif digunakan Asisten AI pada Bidang %s meliputi %s, dengan cakupan sitasi menyeluruh sebesar %s%%.',
+          $kategoriName,
+          $citeSummary,
+          $this->fmtNum($citationCoverage)
+        ),
+      ];
+    } else {
+      $polaDominan[] = [
+        'judul' => 'Tingginya Pertanyaan Umum Belum Terpetakan ke Kode Butir',
+        'uraian' => sprintf(
+          'Dari %d pertanyaan pada Bidang %s, sebagian besar belum menautkan kode butir pedoman eksplisit sehingga perlu penguatan penandaan basis pengetahuan.',
+          $totalTurns,
+          $kategoriName
+        ),
+      ];
+    }
+
+    $polaDominan[] = [
+      'judul' => 'Efektivitas Penyelesaian Mandiri (Defleksi Chatbot)',
+      'uraian' => sprintf(
+        'Sebanyak %d dari %d pertanyaan (%s%%) dapat dijawab tuntas oleh Asisten AI dengan rata-rata %s interaksi per sesi konsultasi.',
+        $deflectionCount,
+        $totalTurns,
+        $this->fmtNum($deflectionRate),
+        $this->fmtNum($kpis['avg_turns_per_session'] ?? 1)
+      ),
+    ];
+
+    if ($escalatedCount > 0) {
+      $polaDominan[] = [
+        'judul' => 'Pola Eskalasi Kasus di Luar Pedoman & Diskresi Petugas',
+        'uraian' => sprintf(
+          'Tercatat %d sesi (%s%%) diarahkan ke pengaduan resmi karena melibatkan ketentuan di luar pedoman aktif, kasus pengecualian tenggat, atau memerlukan verifikasi langsung oleh petugas.',
+          $escalatedCount,
+          $this->fmtNum($escalationRate)
+        ),
+      ];
+    }
+
+    if ($gapCount > 0 && $gaps !== []) {
+      $sampleGap = $gaps[0];
+      $polaDominan[] = [
+        'judul' => 'Celah Pengetahuan pada Pertanyaan Tanpa Rujukan',
+        'uraian' => sprintf(
+          'Ditemukan %d pertanyaan tanpa rujukan pedoman (contoh: %s — "%s"), yang menjadi indikator langsung kebutuhan penambahan materi KB atau FAQ baru.',
+          $gapCount,
+          $sampleGap['kode_sesi'],
+          $this->shortStr((string) $sampleGap['pertanyaan'], 85)
+        ),
+      ];
+    }
+
+    // Susun 3-4 Rekomendasi Tindak Lanjut Konkret
+    $rekomendasi = [];
+    if ($gapCount > 0) {
+      $rekomendasi[] = [
+        'aksi' => 'Penambahan Butir Basis Pengetahuan untuk Celah Informasi',
+        'solusi' => sprintf(
+          'Tinjau %d pertanyaan celah pengetahuan pada tabel log konsultasi, lalu tambahkan butir pedoman resmi beserta dokumen sumbernya ke menu Basis Pengetahuan AI Bidang %s.',
+          $gapCount,
+          $kategoriName
+        ),
+        'prioritas' => 'Tinggi',
+      ];
+    }
+
+    if ($escalatedCount > 0) {
+      $rekomendasi[] = [
+        'aksi' => 'Pemetaan Alur Penanganan Cepat untuk Topik Eskalasi',
+        'solusi' => sprintf(
+          'Susun FAQ panduan persiapan berkas untuk %d topik yang sering memicu eskalasi aduan agar mahasiswa yang dialihkan ke petugas sudah melengkapi bukti sejak awal.',
+          $escalatedCount
+        ),
+        'prioritas' => 'Tinggi',
+      ];
+    }
+
+    $rekomendasi[] = [
+      'aksi' => 'Audit Berkala Akurasi & Kelengkapan Pedoman Teratas',
+      'solusi' => sprintf(
+        'Pastikan butir pedoman yang paling sering dirujuk mahasiswa pada Bidang %s selalu mutakhir terhadap peraturan semester berjalan dan tidak menimbulkan tafsir ganda.',
+        $kategoriName
+      ),
+      'prioritas' => 'Sedang',
+    ];
+
+    $rekomendasi[] = [
+      'aksi' => 'Optimalisasi Cakupan FAQ & Sinkronisasi Antar Bidang',
+      'solusi' => 'Tambahkan pertanyaan praktis berulang dari log chatbot ke halaman FAQ Mahasiswa agar pertanyaan normatif terjawab seragam dan beban konsultasi petugas tetap terkendali.',
+      'prioritas' => 'Normal',
+    ];
+
+    return [
+      'ringkasan_umum' => mb_substr("{$paragraf1}\n\n{$paragraf2}", 0, self::MAX_SUMMARY_CHARS),
+      'pola_dominan' => array_slice($polaDominan, 0, 4),
+      'rekomendasi_tindak_lanjut' => array_slice($rekomendasi, 0, 4),
+    ];
+  }
+
+  /**
+   * Mengelompokkan tema pengaduan dominan secara deterministik dari judul dan ringkasan tiket anonim.
+   *
+   * @param  array<int, array<string, mixed>>  $rows
+   * @return array<int, array{judul: string, desc: string, count: int, codes: array<int, string>}>
+   */
+  private function clusterComplaintThemes(array $rows, string $kategoriName): array
+  {
+    $themeDefs = [
+      [
+        'judul' => 'Kendala KRS, Nilai, & Transkrip Akademik',
+        'desc' => 'pengisian KRS, perbaikan nilai mata kuliah, KHS, dan sinkronisasi portal akademik',
+        'keywords' => ['krs', 'khs', 'nilai', 'ipk', 'ips', 'sks', 'transkrip', 'portalsia', 'nilai belum', 'ulang'],
+      ],
+      [
+        'judul' => 'Layanan Skripsi, Seminar Proposal, & Kerja Praktik',
+        'desc' => 'persyaratan seminar proposal, bimbingan skripsi, dan administrasi kerja praktik (KP)',
+        'keywords' => ['skripsi', 'sempro', 'seminar proposal', 'munaqasyah', 'kp', 'kerja praktik', 'bimbingan', 'dosen pa', 'peminatan'],
+      ],
+      [
+        'judul' => 'Administrasi Registrasi, Cuti, & Status Mahasiswa',
+        'desc' => 'keterlambatan registrasi ulang, pengajuan cuti akademik, dan aktivasi status nonaktif',
+        'keywords' => ['registrasi', 'cuti', 'nonaktif', 'masa studi', 'daftar ulang', 'surat izin', 'aktif kuliah'],
+      ],
+      [
+        'judul' => 'Pembayaran UKT, Tagihan, & Keringanan Biaya',
+        'desc' => 'verifikasi pembayaran UKT, denda keterlambatan, cicilan, atau beasiswa mahasiswa',
+        'keywords' => ['ukt', 'bayar', 'pembayaran', 'tagihan', 'biaya', 'slip', 'denda', 'cicil', 'keringanan', 'beasiswa', 'keuangan'],
+      ],
+      [
+        'judul' => 'Kerusakan Fasilitas Ruang Kelas, Lab, & Sarana',
+        'desc' => 'perbaikan sarana ruang kuliah, laboratorium komputer, AC, proyektor, jaringan Wi-Fi, dan fasilitas umum',
+        'keywords' => ['ac', 'proyektor', 'lcd', 'kursi', 'meja', 'toilet', 'lab', 'laboratorium', 'ruang', 'kelas', 'wifi', 'lampu', 'rusak', 'fasilitas', 'stopkontak'],
+      ],
+    ];
+
+    $buckets = [];
+    foreach ($themeDefs as $idx => $def) {
+      $buckets[$idx] = [
+        'judul' => $def['judul'],
+        'desc' => $def['desc'],
+        'count' => 0,
+        'codes' => [],
+      ];
+    }
+
+    $unmatchedCodes = [];
+    foreach ($rows as $row) {
+      $haystack = mb_strtolower(((string) ($row['judul'] ?? '')) . ' ' . ((string) ($row['isi_ringkas'] ?? '')), 'UTF-8');
+      $code = (string) ($row['kode_tiket'] ?? '');
+      $matchedIdx = null;
+      $bestHits = 0;
+
+      foreach ($themeDefs as $idx => $def) {
+        $hits = 0;
+        foreach ($def['keywords'] as $kw) {
+          if (str_contains($haystack, $kw)) {
+            $hits++;
+          }
+        }
+        if ($hits > $bestHits) {
+          $bestHits = $hits;
+          $matchedIdx = $idx;
+        }
+      }
+
+      if ($matchedIdx !== null) {
+        $buckets[$matchedIdx]['count']++;
+        if ($code !== '') {
+          $buckets[$matchedIdx]['codes'][] = $code;
+        }
+      } elseif ($code !== '') {
+        $unmatchedCodes[] = $code;
+      }
+    }
+
+    $nonEmpty = array_values(array_filter($buckets, static fn(array $b): bool => $b['count'] > 0));
+    usort($nonEmpty, static fn(array $a, array $b): int => $b['count'] <=> $a['count']);
+
+    if ($nonEmpty === [] && $rows !== []) {
+      $nonEmpty[] = [
+        'judul' => "Kendala Layanan Umum Bidang {$kategoriName}",
+        'desc' => "permintaan layanan dan pelaporan umum mahasiswa pada Bidang {$kategoriName}",
+        'count' => count($rows),
+        'codes' => array_slice($unmatchedCodes, 0, 4),
+      ];
+    }
+
+    return $nonEmpty;
+  }
+
+  // =========================================================================
+  // PROMPT BUILDER GEMINI (RINGKAS, TAJAM, HEMAT TOKEN, 2 PARAGRAF)
+  // =========================================================================
 
   private function buildComplaintsSystemInstruction(string $kategoriName): string
   {
     return <<<PROMPT
-Anda adalah Analis Layanan Publik & Penjaminan Mutu SILAPMA Program Studi Sistem Informasi, Fakultas Sains dan Teknologi UINSU.
+Anda adalah Analis Layanan Publik & Penjaminan Mutu SILAPMA Prodi Sistem Informasi FST UINSU.
 
 TUGAS:
-Susun Ringkasan Eksekutif atas data pengaduan mahasiswa pada Bidang "{$kategoriName}" yang objektif, tajam, mudah dipahami oleh pegawai administrasi, serta menjadi panduan operasional harian bagi Admin Petugas Bidang "{$kategoriName}".
+Susun Ringkasan Eksekutif atas data pengaduan mahasiswa Bidang "{$kategoriName}" yang objektif, tajam, mudah dipahami pegawai, dan menjadi panduan operasional harian bagi Admin Petugas.
 
 ATURAN KETAT:
-1. ANONIMITAS MUTLAK: JANGAN pernah menyebutkan nama mahasiswa, NIM, nomor HP, atau email. Rujuk hanya kode tiket (misal PGD-0014) atau pola masalahnya.
-2. BERBASIS DATA NYATA: Setiap angka dan temuan wajib bersumber dari data statistik & daftar tiket yang diberikan. Jangan mengarang angka.
+1. ANONIMITAS MUTLAK: JANGAN pernah menyebut nama mahasiswa, NIM, nomor HP, atau email. Rujuk hanya kode tiket (misal PGD-0014) atau pola masalah.
+2. BERBASIS DATA NYATA: Seluruh angka dan temuan wajib berasal dari KPI & daftar tiket input. Jangan mengarang angka.
 3. FORMAT RINGKASAN UMUM 2 PARAGRAF:
-   - Field "ringkasan_umum" (Paragraf 1): Gambaran umum kondisi layanan dan capaian metrik utama (volume tiket, rasio selesai, backlog, dan SLA) dalam 3–4 kalimat ringkas dan jernih.
-   - Field "kesimpulan_detail" (Paragraf 2): Kesimpulan menyeluruh atas seluruh pengaduan secara detail dalam 4–5 kalimat—jelaskan sintesis akar masalah utama mahasiswa, tingkat kesiapan/efektivitas penanganan petugas saat ini, kendala paling krusial yang perlu segera diatasi, dan arah prioritas perbaikan bidang.
-4. PENANGANAN DATA PERCOBAAN/TIDAK VALID: Fokuskan analisis utama pada kendala substantif mahasiswa. Jika ditemukan tiket percobaan/tidak valid atau tanggapan petugas yang kurang formal, soroti secara profesional sebagai evaluasi tata kelola layanan dan standar komunikasi petugas.
-5. BAGIAN "rekomendasi_tindak_lanjut": Wajib berupa SARAN & SOLUSI OPERASIONAL KONKRET yang bisa langsung dikerjakan oleh Admin Petugas Bidang "{$kategoriName}".
-6. GAYA BAHASA: Bahasa Indonesia formal-modern yang jernih, mengalir, mudah dibaca pegawai, tanpa LaTeX ($, $$, \ge), tanpa markdown heading (#), dan tanpa simbol asterisk (**).
+   - "ringkasan_umum" (Paragraf 1): Gambaran umum kondisi layanan dan capaian metrik utama (volume tiket, rasio selesai, backlog, dan SLA) dalam 3–4 kalimat jernih.
+   - "kesimpulan_detail" (Paragraf 2): Kesimpulan menyeluruh secara detail dalam 4–5 kalimat—sintesis akar masalah utama mahasiswa, efektivitas penanganan saat ini, kendala paling krusial, dan prioritas perbaikan bidang.
+4. "rekomendasi_tindak_lanjut": Wajib berupa SARAN & SOLUSI OPERASIONAL KONKRET yang langsung bisa dikerjakan Admin Petugas Bidang "{$kategoriName}".
+5. GAYA BAHASA: Bahasa Indonesia formal-modern yang mengalir, bebas LaTeX ($, \ge), tanpa heading markdown (#), dan tanpa tanda bintang (**).
 PROMPT;
   }
 
   private function buildChatbotSystemInstruction(string $kategoriName): string
   {
     return <<<PROMPT
-Anda adalah Analis Pengetahuan & Layanan Digital SILAPMA Program Studi Sistem Informasi, Fakultas Sains dan Teknologi UINSU.
+Anda adalah Analis Pengetahuan & Layanan Digital SILAPMA Prodi Sistem Informasi FST UINSU.
 
 TUGAS:
-Susun Ringkasan Eksekutif atas data konsultasi Chatbot AI Mahasiswa yang berkaitan dengan Bidang "{$kategoriName}" agar Admin Petugas mudah memahami tren kebutuhan informasi mahasiswa, efektivitas defleksi AI, dan celah pedoman yang perlu segera dilengkapi.
+Susun Ringkasan Eksekutif atas data konsultasi Chatbot AI Mahasiswa pada Bidang "{$kategoriName}" agar Admin Petugas memahami kebutuhan informasi mahasiswa, efektivitas defleksi AI, dan celah pedoman yang perlu dilengkapi.
 
 ATURAN KETAT:
-1. ANONIMITAS MUTLAK: JANGAN pernah menyebutkan nama mahasiswa, NIM, nomor HP, atau email. Rujuk hanya kode sesi (misal SESI-6E0BE1), kode butir pedoman (misal A2, A12), atau topik pertanyaannya.
-2. BERBASIS DATA NYATA: Gunakan statistik sesi, tingkat penyelesaian AI (defleksi), rujukan teratas, serta daftar pertanyaan tanpa rujukan (celah pengetahuan) yang tersedia pada input.
+1. ANONIMITAS MUTLAK: JANGAN pernah menyebut nama mahasiswa, NIM, nomor HP, atau email. Rujuk hanya kode sesi (misal SESI-6E0BE1), kode butir pedoman (misal A2, A7), atau topik pertanyaan.
+2. BERBASIS DATA NYATA: Gunakan KPI sesi, tingkat defleksi, rujukan teratas, serta pertanyaan celah pengetahuan dari input.
 3. FORMAT RINGKASAN UMUM 2 PARAGRAF:
-   - Field "ringkasan_umum" (Paragraf 1): Gambaran umum aktivitas konsultasi chatbot dan capaian angka utama (jumlah pertanyaan/sesi, persentase defleksi AI, cakupan rujukan, dan eskalasi) dalam 3–4 kalimat jernih.
-   - Field "kesimpulan_detail" (Paragraf 2): Kesimpulan mendalam atas seluruh konsultasi AI secara detail dalam 4–5 kalimat—uraikan benang merah topik yang paling dibutuhkan mahasiswa, seberapa efektif Basis Pengetahuan saat ini menjawab kebutuhan tersebut, dampak celah pengetahuan atau eskalasi yang muncul, serta kesimpulan prioritas penguatan layanan informasi bidang.
-4. BAGIAN "rekomendasi_tindak_lanjut": Wajib berupa SARAN & SOLUSI KONKRET untuk Admin Petugas Bidang "{$kategoriName}" (misalnya pembaruan butir Basis Pengetahuan, penambahan FAQ, atau antisipasi eskalasi).
-5. GAYA BAHASA: Bahasa Indonesia formal-modern yang jernih, lugas, mudah dipahami pegawai, tanpa LaTeX ($, $$, \ge), tanpa markdown heading (#), dan tanpa simbol asterisk (**).
+   - "ringkasan_umum" (Paragraf 1): Gambaran umum aktivitas chatbot dan capaian angka utama (pertanyaan/sesi, defleksi, cakupan rujukan, eskalasi) dalam 3–4 kalimat.
+   - "kesimpulan_detail" (Paragraf 2): Kesimpulan mendalam dalam 4–5 kalimat—benang merah topik mahasiswa, efektivitas Basis Pengetahuan, dampak celah/eskalasi, dan prioritas penguatan layanan bidang.
+4. "rekomendasi_tindak_lanjut": Wajib berupa SARAN & SOLUSI KONKRET untuk Admin Petugas Bidang "{$kategoriName}".
+5. GAYA BAHASA: Bahasa Indonesia formal-modern yang jernih, bebas LaTeX ($, \ge), tanpa heading (#), dan tanpa tanda bintang (**).
 PROMPT;
   }
 
@@ -403,55 +1033,45 @@ PROMPT;
     $rows = array_slice($reportData['rows'] ?? [], 0, self::MAX_SAMPLE_ROWS);
 
     $lines = [
-      "BIDANG: {$kategoriName}",
-      "PERIODE LAPORAN: {$periodLabel}",
-      'FILTER STATUS: ' . ($statusFilter ? strtoupper($statusFilter) : 'Semua Status'),
-      '',
-      'RINGKASAN KPI PENGADUAN:',
-      '- Total Pengaduan: ' . ($kpis['total'] ?? 0),
-      '- Selesai: ' . ($kpis['selesai'] ?? 0) . ' (' . ($kpis['completion_rate'] ?? 0) . '% dari tiket valid)',
-      '- Diproses: ' . ($kpis['diproses'] ?? 0),
-      '- Menunggu (Pending): ' . ($kpis['pending'] ?? 0),
-      '- Tidak Valid: ' . ($kpis['tidak_valid'] ?? 0) . ' (' . ($kpis['invalid_rate'] ?? 0) . '%)',
-      '- Backlog Aktif (Pending + Diproses): ' . ($kpis['active_backlog'] ?? 0),
-      '- Rata-rata SLA Selesai: ' . ($kpis['avg_sla_days'] !== null ? $kpis['avg_sla_days'] . ' hari' : 'Belum ada') . ' | Median SLA: ' . ($kpis['median_sla_days'] !== null ? $kpis['median_sla_days'] . ' hari' : 'Belum ada'),
-      '- Kelengkapan Bukti Lampiran: ' . ($kpis['with_evidence_pct'] ?? 0) . '%',
+      "BIDANG: {$kategoriName} | PERIODE: {$periodLabel} | FILTER: " . ($statusFilter ? strtoupper($statusFilter) : 'Semua'),
+      sprintf(
+        'KPI: Total=%d, Selesai=%d (%s%% valid), Diproses=%d, Pending=%d, TidakValid=%d (%s%%), Backlog=%d, AvgSLA=%s hr, MedianSLA=%s hr, Bukti=%s%%',
+        (int) ($kpis['total'] ?? 0),
+        (int) ($kpis['selesai'] ?? 0),
+        $kpis['completion_rate'] ?? 0,
+        (int) ($kpis['diproses'] ?? 0),
+        (int) ($kpis['pending'] ?? 0),
+        (int) ($kpis['tidak_valid'] ?? 0),
+        $kpis['invalid_rate'] ?? 0,
+        (int) ($kpis['active_backlog'] ?? 0),
+        $kpis['avg_sla_days'] !== null ? $kpis['avg_sla_days'] : '-',
+        $kpis['median_sla_days'] !== null ? $kpis['median_sla_days'] : '-',
+        $kpis['with_evidence_pct'] ?? 0
+      ),
     ];
 
     if ($openTickets !== []) {
-      $lines[] = '';
-      $lines[] = 'TIKET AKTIF PALING LAMA TERTAHAN:';
+      $lines[] = 'TIKET AKTIF TERTAHAN TERLAMA:';
       foreach ($openTickets as $open) {
-        $lines[] = sprintf(
-          '- [%s | %s | %s] %s (%s)',
-          $open['kode_tiket'],
-          $open['status_label'],
-          $open['tanggal_label'],
-          $open['judul'],
-          $open['durasi_label']
-        );
+        $lines[] = sprintf('- [%s|%s|%s] %s (%s)', $open['kode_tiket'], $open['status_label'], $open['tanggal_label'], $open['judul'], $open['durasi_label']);
       }
     }
 
-    $lines[] = '';
-    $lines[] = 'DAFTAR PENGADUAN ANONIM (MAKS. ' . self::MAX_SAMPLE_ROWS . ' TERBARU):';
+    $lines[] = 'SAMPEL PENGADUAN ANONIM (MAKS. ' . self::MAX_SAMPLE_ROWS . ' TERBARU):';
     foreach ($rows as $row) {
-      $isiShort = mb_substr((string) ($row['isi_ringkas'] ?? ''), 0, 140);
-      $respShort = mb_substr((string) ($row['tanggapan_ringkas'] ?? '–'), 0, 110);
       $lines[] = sprintf(
-        '- [%s | %s | %s | Durasi: %s] Judul: %s | Ringkas: %s | Tanggapan: %s',
+        '- [%s|%s|%s|%s] %s | Isi: %s | Jawab: %s',
         $row['kode_tiket'],
         $row['tanggal_label'],
         $row['status_label'],
         $row['durasi_label'],
-        $row['judul'],
-        $isiShort,
-        $respShort
+        $this->shortStr((string) ($row['judul'] ?? ''), 75),
+        $this->shortStr((string) ($row['isi_ringkas'] ?? ''), 100),
+        $this->shortStr((string) ($row['tanggapan_ringkas'] ?? '-'), 85)
       );
     }
 
-    $lines[] = '';
-    $lines[] = 'Susun: (1) ringkasan_umum sebagai Paragraf 1 (3-4 kalimat gambaran umum & metrik), (2) kesimpulan_detail sebagai Paragraf 2 (4-5 kalimat kesimpulan pengaduan secara detail, akar kendala, efektivitas penanganan, dan fokus prioritas), (3) 3-4 pola_dominan, dan (4) 3-4 rekomendasi_tindak_lanjut konkret untuk Admin Petugas. Kembalikan HANYA JSON sesuai skema.';
+    $lines[] = 'Kembalikan HANYA JSON sesuai skema (ringkasan_umum, kesimpulan_detail, 3-4 pola_dominan, 3-4 rekomendasi_tindak_lanjut).';
 
     return implode("\n", $lines);
   }
@@ -466,52 +1086,51 @@ PROMPT;
   ): string {
     $kpis = $reportData['kpis'] ?? [];
     $topCitations = $reportData['charts']['top_citations'] ?? [];
-    $gaps = $reportData['knowledge_gaps'] ?? [];
+    $gaps = array_slice($reportData['knowledge_gaps'] ?? [], 0, 8);
     $rows = array_slice($reportData['rows'] ?? [], 0, self::MAX_SAMPLE_ROWS);
 
     $lines = [
-      "BIDANG: {$kategoriName}",
-      "PERIODE LAPORAN: {$periodLabel}",
-      '',
-      'RINGKASAN KPI KONSULTASI CHATBOT AI:',
-      '- Total Pertanyaan (Turns): ' . ($kpis['total_turns'] ?? 0) . ' dalam ' . ($kpis['total_sessions'] ?? 0) . ' sesi konsultasi',
-      '- Tuntas di AI (Defleksi): ' . ($kpis['deflection_count'] ?? 0) . ' (' . ($kpis['deflection_rate'] ?? 0) . '%)',
-      '- Disarankan Eskalasi ke Pengaduan Resmi: ' . ($kpis['escalated_count'] ?? 0) . ' (' . ($kpis['escalation_rate'] ?? 0) . '%)',
-      '- Cakupan Jawaban Berdasar Rujukan Pedoman/FAQ: ' . ($kpis['citation_coverage_rate'] ?? 0) . '%',
-      '- Pertanyaan Celah Pengetahuan (Tanpa Rujukan / Fallback): ' . ($kpis['knowledge_gap_count'] ?? 0),
+      "BIDANG: {$kategoriName} | PERIODE: {$periodLabel}",
+      sprintf(
+        'KPI CHATBOT: Turns=%d, Sesi=%d, Defleksi=%d (%s%%), Eskalasi=%d (%s%%), CakupanRujukan=%s%%, Celah=%d',
+        (int) ($kpis['total_turns'] ?? 0),
+        (int) ($kpis['total_sessions'] ?? 0),
+        (int) ($kpis['deflection_count'] ?? 0),
+        $kpis['deflection_rate'] ?? 0,
+        (int) ($kpis['escalated_count'] ?? 0),
+        $kpis['escalation_rate'] ?? 0,
+        $kpis['citation_coverage_rate'] ?? 0,
+        (int) ($kpis['knowledge_gap_count'] ?? 0)
+      ),
     ];
 
     if ($topCitations !== []) {
-      $lines[] = '';
-      $lines[] = 'BUTIR PEDOMAN / FAQ PALING SERING DIRUJUK AI:';
-      foreach ($topCitations as $cite) {
-        $lines[] = sprintf('- %s (%d kali dirujuk)', $cite['label'], (int) $cite['count']);
-      }
+      $lines[] = 'RUJUKAN TERATAS: ' . implode('; ', array_map(
+        static fn(array $c): string => "{$c['label']} ({$c['count']}x)",
+        array_slice($topCitations, 0, 6)
+      ));
     }
 
     if ($gaps !== []) {
-      $lines[] = '';
-      $lines[] = 'PERTANYAAN CELAH PENGETAHUAN (BELUM ADA RUJUKAN PEDOMAN):';
+      $lines[] = 'CELAH PENGETAHUAN:';
       foreach ($gaps as $gap) {
-        $lines[] = sprintf('- [%s] "%s" (%s)', $gap['kode_sesi'], mb_substr((string) $gap['pertanyaan'], 0, 140), $gap['alasan']);
+        $lines[] = sprintf('- [%s] "%s" (%s)', $gap['kode_sesi'], $this->shortStr((string) $gap['pertanyaan'], 100), $gap['alasan']);
       }
     }
 
-    $lines[] = '';
-    $lines[] = 'LOG KONSULTASI ANONIM (MAKS. ' . self::MAX_SAMPLE_ROWS . ' TERBARU):';
+    $lines[] = 'SAMPEL LOG KONSULTASI ANONIM (MAKS. ' . self::MAX_SAMPLE_ROWS . ' TERBARU):';
     foreach ($rows as $row) {
       $lines[] = sprintf(
-        '- [%s | %s | Rujukan: %s] Tanya: "%s" | Ringkas Jawab: "%s"',
+        '- [%s|%s|Ruj:%s] T: "%s" | J: "%s"',
         $row['kode_sesi'],
         $row['status_label'],
         $row['citations_label'],
-        mb_substr((string) $row['pertanyaan_ringkas'], 0, 120),
-        mb_substr((string) $row['jawaban_ringkas'], 0, 110)
+        $this->shortStr((string) ($row['pertanyaan_ringkas'] ?? ''), 95),
+        $this->shortStr((string) ($row['jawaban_ringkas'] ?? ''), 85)
       );
     }
 
-    $lines[] = '';
-    $lines[] = 'Susun: (1) ringkasan_umum sebagai Paragraf 1 (3-4 kalimat gambaran umum aktivitas & metrik defleksi), (2) kesimpulan_detail sebagai Paragraf 2 (4-5 kalimat kesimpulan konsultasi AI secara detail, benang merah kebutuhan mahasiswa, efektivitas pedoman, celah/eskalasi, dan prioritas penguatan bidang), (3) 3-4 pola_dominan, dan (4) 3-4 rekomendasi_tindak_lanjut konkret untuk Admin Petugas. Kembalikan HANYA JSON sesuai skema.';
+    $lines[] = 'Kembalikan HANYA JSON sesuai skema (ringkasan_umum, kesimpulan_detail, 3-4 pola_dominan, 3-4 rekomendasi_tindak_lanjut).';
 
     return implode("\n", $lines);
   }
@@ -523,48 +1142,33 @@ PROMPT;
       'properties' => [
         'ringkasan_umum' => [
           'type' => 'STRING',
-          'description' => 'Paragraf 1 (3 sampai 4 kalimat): Gambaran umum kondisi layanan dan capaian angka utama (KPI) periode laporan berdasarkan data nyata.',
+          'description' => 'Paragraf 1 (3-4 kalimat): Gambaran umum kondisi layanan dan capaian angka KPI utama.',
         ],
         'kesimpulan_detail' => [
           'type' => 'STRING',
-          'description' => 'Paragraf 2 (4 sampai 5 kalimat): Kesimpulan menyeluruh atas seluruh pengaduan atau konsultasi AI secara detail, meliputi sintesis akar masalah/kebutuhan utama mahasiswa, efektivitas penanganan atau defleksi saat ini, celah krusial, dan arah prioritas tindak lanjut bidang.',
+          'description' => 'Paragraf 2 (4-5 kalimat): Kesimpulan menyeluruh secara detail mencakup akar masalah/kebutuhan mahasiswa, efektivitas penanganan/defleksi, celah krusial, dan prioritas tindak lanjut bidang.',
         ],
         'pola_dominan' => [
           'type' => 'ARRAY',
-          'description' => '3 sampai 4 pola masalah atau tema pertanyaan dominan.',
           'items' => [
             'type' => 'OBJECT',
             'properties' => [
-              'judul' => [
-                'type' => 'STRING',
-                'description' => 'Judul singkat pola temuan (maks. 90 karakter).',
-              ],
-              'uraian' => [
-                'type' => 'STRING',
-                'description' => 'Penjelasan konkret 1-2 kalimat beserta konteks angka/kode rujukan.',
-              ],
+              'judul' => ['type' => 'STRING'],
+              'uraian' => ['type' => 'STRING'],
             ],
             'required' => ['judul', 'uraian'],
           ],
         ],
         'rekomendasi_tindak_lanjut' => [
           'type' => 'ARRAY',
-          'description' => '3 sampai 4 saran dan solusi operasional konkret untuk admin petugas bidang.',
           'items' => [
             'type' => 'OBJECT',
             'properties' => [
-              'aksi' => [
-                'type' => 'STRING',
-                'description' => 'Nama langkah tindak lanjut strategis (maks. 90 karakter).',
-              ],
-              'solusi' => [
-                'type' => 'STRING',
-                'description' => 'Uraian solusi praktis yang dapat langsung dilaksanakan oleh admin petugas (1-2 kalimat).',
-              ],
+              'aksi' => ['type' => 'STRING'],
+              'solusi' => ['type' => 'STRING'],
               'prioritas' => [
                 'type' => 'STRING',
                 'enum' => ['Tinggi', 'Sedang', 'Normal'],
-                'description' => 'Tingkat urgensi tindak lanjut.',
               ],
             ],
             'required' => ['aksi', 'solusi', 'prioritas'],
@@ -585,7 +1189,7 @@ PROMPT;
     $generationConfig = [
       'temperature' => 0.25,
       'topP' => 0.85,
-      'maxOutputTokens' => 2560,
+      'maxOutputTokens' => 1600,
       'responseMimeType' => 'application/json',
       'responseSchema' => $this->responseSchema(),
     ];
@@ -599,14 +1203,16 @@ PROMPT;
     return Http::withOptions([
       'force_ip_resolve' => 'v4',
       'version' => '1.1',
+      'decode_content' => true,
     ])
       ->withHeaders([
         'Content-Type' => 'application/json',
+        'Accept-Encoding' => 'gzip',
         'X-goog-api-key' => $apiKey,
         'Expect' => '',
       ])
       ->acceptJson()
-      ->connectTimeout(10)
+      ->connectTimeout(4)
       ->timeout(self::REQUEST_TIMEOUT_SEC)
       ->post($endpoint, [
         'system_instruction' => [
@@ -696,9 +1302,6 @@ PROMPT;
     ];
   }
 
-  /**
-   * Menjaga pemisah antar-paragraf (\n\n) tetap utuh saat sanitasi teks.
-   */
   private function sanitizeMultiparagraphText(string $raw): string
   {
     $trimmed = trim($raw);
@@ -776,6 +1379,61 @@ PROMPT;
     return null;
   }
 
+  private function applySmartCooldown(string $model, int $status, string $errorMessage): void
+  {
+    $low = strtolower($errorMessage);
+
+    if ($status === 429) {
+      if (str_contains($low, 'per day') || str_contains($low, 'free_tier_requests')) {
+        $this->markModelCooldown($model, 3600);
+        try {
+          Cache::put($this->dailyQuotaKey($model), true, now()->addMinutes(60));
+        } catch (Throwable) {
+        }
+
+        return;
+      }
+      $this->markModelCooldown($model, 180);
+
+      return;
+    }
+
+    if ($status === 404) {
+      $this->markModelCooldown($model, 21600);
+
+      return;
+    }
+
+    $this->markModelCooldown($model, 45);
+  }
+
+  private function isInCooldown(string $model): bool
+  {
+    try {
+      return Cache::has($this->cooldownKey($model));
+    } catch (Throwable) {
+      return false;
+    }
+  }
+
+  private function isDailyQuotaExhausted(string $model): bool
+  {
+    try {
+      return Cache::has($this->dailyQuotaKey($model));
+    } catch (Throwable) {
+      return false;
+    }
+  }
+
+  private function isNoThinkingConfig(string $model): bool
+  {
+    try {
+      return Cache::has($this->noThinkingConfigKey($model));
+    } catch (Throwable) {
+      return false;
+    }
+  }
+
   private function summaryCacheKey(
     string $type,
     int $kategoriId,
@@ -792,6 +1450,11 @@ PROMPT;
     return 'gemini_model_cooldown:' . md5($model);
   }
 
+  private function dailyQuotaKey(string $model): string
+  {
+    return 'gemini_model_daily_429:' . md5($model);
+  }
+
   private function noThinkingConfigKey(string $model): string
   {
     return 'gemini_no_thinking_cfg:' . md5($model);
@@ -802,7 +1465,6 @@ PROMPT;
     try {
       Cache::put($this->cooldownKey($model), true, now()->addSeconds($seconds));
     } catch (Throwable) {
-      // Abaikan bila driver cache sementara bermasalah
     }
   }
 
@@ -811,8 +1473,22 @@ PROMPT;
     try {
       Cache::put($this->noThinkingConfigKey($model), true, now()->addDay());
     } catch (Throwable) {
-      // Abaikan bila driver cache sementara bermasalah
     }
+  }
+
+  private function shortStr(string $text, int $limit): string
+  {
+    $clean = trim(preg_replace('/\s+/u', ' ', $text) ?? '');
+    if (mb_strlen($clean) <= $limit) {
+      return $clean;
+    }
+
+    return rtrim(mb_substr($clean, 0, $limit - 1)) . '…';
+  }
+
+  private function fmtNum(float|int $val): string
+  {
+    return rtrim(rtrim(number_format((float) $val, 1, ',', '.'), '0'), ',');
   }
 
   private function formatIndoDateTime(Carbon $date): string
