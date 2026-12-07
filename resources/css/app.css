@@ -1,0 +1,492 @@
+@import url("https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap");
+@import "tailwindcss";
+
+@source '../../vendor/laravel/framework/src/Illuminate/Pagination/resources/views/*.blade.php';
+@source '../../storage/framework/views/*.php';
+@source '../**/*.blade.php';
+@source '../**/*.js';
+
+@theme {
+    --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+    --font-display: "Outfit", ui-sans-serif, system-ui, sans-serif;
+}
+
+:root {
+    --green-uinsu: #1a6b3c;
+    --green-deep: #0f3d23;
+    --green-light: #2d8a52;
+    --green-pale: #e8f5ee;
+    --green-mid: #c3e6d1;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+html,
+body {
+    min-height: 100%;
+}
+
+body {
+    margin: 0;
+    background: #f3f7f4;
+    color: #1f2937;
+    font-family: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+    font-size: 15px;
+    line-height: 1.6;
+}
+
+h1,
+h2,
+h3,
+h4,
+.brand {
+    font-family: "Outfit", ui-sans-serif, system-ui, sans-serif;
+}
+
+[x-cloak] {
+    display: none !important;
+}
+
+.card {
+    background: #ffffff;
+    border-radius: 14px;
+    box-shadow: 0 2px 12px rgba(26, 107, 60, 0.07);
+}
+
+.hero-gradient {
+    background: linear-gradient(
+        135deg,
+        var(--green-uinsu) 0%,
+        var(--green-light) 60%,
+        #4ade80 100%
+    );
+}
+
+.btn-primary {
+    background: var(--green-uinsu);
+    color: #ffffff;
+    transition:
+        background 180ms ease,
+        transform 180ms ease;
+}
+
+.btn-primary:hover {
+    background: var(--green-light);
+    transform: translateY(-1px);
+}
+
+.btn-outline {
+    border: 1.5px solid var(--green-uinsu);
+    background: #ffffff;
+    color: var(--green-uinsu);
+    transition: background 180ms ease;
+}
+
+.btn-outline:hover {
+    background: var(--green-pale);
+}
+
+.badge-pending {
+    background: #fef3c7;
+    color: #92400e;
+}
+.badge-diproses {
+    background: #dbeafe;
+    color: #1e40af;
+}
+.badge-selesai {
+    background: #d1fae5;
+    color: #065f46;
+}
+.badge-tidakvalid {
+    background: #fee2e2;
+    color: #991b1b;
+}
+
+.fade-in {
+    animation: fadeIn 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes fadeIn {
+    from {
+        opacity: 0;
+        transform: translateY(6px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+.break-anywhere {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
+input:focus,
+select:focus,
+textarea:focus {
+    outline: 2px solid var(--green-uinsu);
+    outline-offset: 1px;
+}
+
+/* =========================================================
+   SILAPMA Academic Editorial System (Auth & Portal Petugas)
+   ========================================================= */
+
+.officer-visual-panel {
+    background-color: var(--green-deep);
+    background-image:
+        linear-gradient(
+            180deg,
+            rgba(12, 50, 29, 0.88) 0%,
+            rgba(20, 82, 47, 0.72) 48%,
+            rgba(10, 42, 24, 0.94) 100%
+        ),
+        url("/images/petugas.jpg");
+    background-size: cover;
+    background-position: center;
+}
+
+.student-visual-panel {
+    background-color: var(--green-deep);
+    background-image:
+        linear-gradient(
+            180deg,
+            rgba(14, 58, 33, 0.86) 0%,
+            rgba(26, 107, 60, 0.72) 50%,
+            rgba(11, 46, 26, 0.94) 100%
+        ),
+        url("/images/mahasiswa.png");
+    background-size: cover;
+    background-position: center;
+}
+
+.officer-banner {
+    background-color: var(--green-deep);
+    background-image:
+        linear-gradient(
+            115deg,
+            rgba(9, 37, 21, 0.9) 0%,
+            rgba(16, 66, 38, 0.78) 55%,
+            rgba(10, 44, 25, 0.72) 100%
+        ),
+        url("/images/petugas.jpg");
+    background-size: cover;
+    background-position: center;
+}
+.officer-surface {
+    background-color: #ffffff;
+    border: 1px solid rgba(209, 219, 213, 0.85);
+    border-radius: 14px;
+    box-shadow: 0 1px 3px rgba(15, 61, 35, 0.04);
+}
+
+.officer-auth-input,
+.officer-field,
+.otp-digit-input {
+    border: 1px solid #dce4df;
+    background-color: #f8faf9;
+    color: #1f2937;
+    transition:
+        border-color 160ms ease,
+        background-color 160ms ease,
+        box-shadow 160ms ease;
+}
+
+.officer-auth-input:focus,
+.officer-field:focus,
+.otp-digit-input:focus {
+    outline: none;
+    border-color: var(--green-uinsu);
+    background-color: #ffffff;
+    box-shadow: 0 0 0 3px rgba(26, 107, 60, 0.12);
+}
+
+.officer-auth-input.is-invalid,
+.officer-field.is-invalid,
+.otp-digit-input.is-invalid {
+    border-color: #dc2626;
+    background-color: #fef2f2;
+}
+
+.officer-auth-input.is-invalid:focus,
+.officer-field.is-invalid:focus,
+.otp-digit-input.is-invalid:focus {
+    border-color: #dc2626;
+    box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.12);
+}
+
+.officer-submit-btn {
+    background-color: var(--green-uinsu);
+    color: #ffffff;
+    transition:
+        background-color 160ms ease,
+        transform 160ms ease,
+        box-shadow 160ms ease;
+}
+
+.officer-submit-btn:hover:not(:disabled) {
+    background-color: var(--green-light);
+    transform: translateY(-1px);
+    box-shadow: 0 10px 22px -12px rgba(26, 107, 60, 0.55);
+}
+
+.officer-submit-btn:active:not(:disabled) {
+    transform: translateY(0);
+}
+
+.officer-nav-btn {
+    color: #4b5563;
+    transition:
+        background-color 160ms ease,
+        color 160ms ease;
+}
+
+.officer-nav-btn:hover {
+    background-color: #f4f7f5;
+    color: var(--green-deep);
+}
+
+.officer-nav-btn.is-active {
+    background-color: var(--green-pale);
+    color: var(--green-uinsu);
+    font-weight: 600;
+}
+
+/* =========================================================
+   Dashboard Mahasiswa — Fresh Modern Academic Sidebar UI
+   ========================================================= */
+
+.mhs-surface {
+    background-color: #ffffff;
+    border: 1px solid rgba(214, 226, 219, 0.9);
+    border-radius: 18px;
+    box-shadow: 0 10px 30px -22px rgba(26, 107, 60, 0.18);
+}
+
+.mhs-stat-card {
+    background-color: #ffffff;
+    border: 1px solid rgba(214, 226, 219, 0.9);
+    border-radius: 18px;
+    box-shadow: 0 8px 24px -20px rgba(26, 107, 60, 0.16);
+    transition:
+        transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+        border-color 180ms ease,
+        box-shadow 200ms ease;
+}
+
+.mhs-stat-card:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 16px 32px -20px rgba(26, 107, 60, 0.24);
+}
+
+.mhs-hero-card {
+    background-color: #165d34;
+    background-image:
+        linear-gradient(
+            118deg,
+            rgba(10, 44, 25, 0.91) 0%,
+            rgba(19, 80, 45, 0.78) 52%,
+            rgba(14, 62, 35, 0.68) 100%
+        ),
+        url("/images/mahasiswa.png");
+    background-size: cover;
+    background-position: center;
+    box-shadow: 0 20px 38px -24px rgba(15, 61, 35, 0.55);
+}
+.mhs-sidebar-item {
+    color: #526259;
+    transition:
+        background-color 160ms ease,
+        color 160ms ease,
+        box-shadow 160ms ease;
+}
+
+.mhs-sidebar-item:hover {
+    background-color: #f3f8f5;
+    color: #0f3d23;
+}
+
+.mhs-sidebar-item.is-active {
+    background-color: #e8f5ee;
+    color: #1a6b3c;
+    font-weight: 600;
+    box-shadow: inset 3px 0 0 #1a6b3c;
+}
+
+.mhs-cta-btn {
+    background: linear-gradient(135deg, #1a6b3c 0%, #267d4a 100%);
+    color: #ffffff;
+    box-shadow:
+        0 10px 20px -12px rgba(26, 107, 60, 0.65),
+        inset 0 1px 0 rgba(255, 255, 255, 0.18);
+    transition:
+        transform 170ms cubic-bezier(0.22, 1, 0.36, 1),
+        box-shadow 170ms ease,
+        filter 170ms ease;
+}
+
+.mhs-cta-btn:hover:not(:disabled) {
+    transform: translateY(-1px);
+    filter: brightness(1.04);
+    box-shadow:
+        0 14px 24px -12px rgba(26, 107, 60, 0.72),
+        inset 0 1px 0 rgba(255, 255, 255, 0.24);
+}
+
+.mhs-cta-btn:active:not(:disabled) {
+    transform: translateY(0);
+}
+
+/* =========================================================
+   Asisten AI — Academic Concierge Workspace
+   ========================================================= */
+
+.mhs-ai-welcome {
+    background-color: #124c2b;
+    background-image:
+        linear-gradient(
+            122deg,
+            rgba(14, 59, 34, 0.84) 0%,
+            rgba(26, 107, 60, 0.62) 58%,
+            rgba(38, 125, 74, 0.48) 100%
+        ),
+        url("/images/mahasiswa.png");
+    background-size: cover;
+    background-position: center;
+}
+
+.mhs-ai-prompt-card {
+    background-color: #ffffff;
+    border: 1px solid #dce8e0;
+    border-radius: 16px;
+    transition:
+        transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+        border-color 180ms ease,
+        background-color 180ms ease,
+        box-shadow 180ms ease;
+}
+
+.mhs-ai-prompt-card:hover {
+    transform: translateY(-2px);
+    border-color: rgba(26, 107, 60, 0.45);
+    background-color: #f8fcf9;
+    box-shadow: 0 14px 28px -20px rgba(26, 107, 60, 0.35);
+}
+
+.ai-prose {
+    color: #24332b;
+    font-size: 0.9rem;
+    line-height: 1.7;
+    word-break: break-word;
+}
+
+.ai-prose p {
+    margin: 0;
+}
+
+.ai-prose p + p,
+.ai-prose p + ul,
+.ai-prose p + ol,
+.ai-prose ul + p,
+.ai-prose ol + p {
+    margin-top: 0.65rem;
+}
+
+.ai-prose strong {
+    font-weight: 700;
+    color: #0f291a;
+}
+
+.ai-prose em {
+    font-style: italic;
+    color: #184e30;
+}
+
+.ai-prose ul,
+.ai-prose ol {
+    margin: 0.45rem 0 0;
+    padding-left: 1.2rem;
+}
+
+.ai-prose ul {
+    list-style-type: disc;
+}
+
+.ai-prose ol {
+    list-style-type: decimal;
+}
+
+.ai-prose li + li {
+    margin-top: 0.3rem;
+}
+
+.ai-prose li::marker {
+    color: #1a6b3c;
+    font-weight: 600;
+}
+
+.ai-chat-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: #cde0d4 transparent;
+}
+
+.ai-chat-scroll::-webkit-scrollbar {
+    width: 6px;
+}
+
+.ai-chat-scroll::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+.ai-chat-scroll::-webkit-scrollbar-thumb {
+    background-color: #cde0d4;
+    border-radius: 999px;
+}
+
+.ai-chat-scroll::-webkit-scrollbar-thumb:hover {
+    background-color: #9ec5ae;
+}
+
+@keyframes aiDotPulse {
+    0%,
+    80%,
+    100% {
+        opacity: 0.3;
+        transform: translateY(0);
+    }
+    40% {
+        opacity: 1;
+        transform: translateY(-3px);
+    }
+}
+
+.ai-thinking-dot {
+    animation: aiDotPulse 1.15s infinite ease-in-out !important;
+}
+
+.ai-thinking-dot:nth-child(2) {
+    animation-delay: 0.16s !important;
+}
+
+.ai-thinking-dot:nth-child(3) {
+    animation-delay: 0.32s !important;
+}
+
+@keyframes aiMessageEnter {
+    from {
+        opacity: 0;
+        transform: translateY(8px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+.ai-msg-enter {
+    animation: aiMessageEnter 240ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+}

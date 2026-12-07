@@ -1,0 +1,597 @@
+<!doctype html>
+<html lang="id">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+
+        <title>Kalkulator Nilai Mahasiswa</title>
+
+        <style>
+            /* Pengaturan dasar */
+            * {
+                box-sizing: border-box;
+            }
+
+            body {
+                margin: 0;
+                padding: 25px;
+
+                font-family: Arial, sans-serif;
+                color: #263238;
+                background-color: #eef2f7;
+            }
+
+            /* Kartu utama */
+            .card {
+                width: 100%;
+                max-width: 650px;
+                margin: 0 auto;
+                padding: 28px;
+
+                background-color: white;
+                border-radius: 12px;
+                box-shadow: 0 4px 14px rgba(0, 0, 0, 0.1);
+            }
+
+            /* Judul */
+            h1 {
+                margin-top: 0;
+                margin-bottom: 8px;
+
+                color: #2459a9;
+                text-align: center;
+            }
+
+            .deskripsi {
+                margin-bottom: 28px;
+
+                color: #667085;
+                text-align: center;
+                line-height: 1.5;
+            }
+
+            /* Form nilai */
+            .form-nilai {
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                gap: 16px;
+            }
+
+            .form-group {
+                display: flex;
+                flex-direction: column;
+            }
+
+            .form-group.full {
+                grid-column: 1 / -1;
+            }
+
+            label {
+                margin-bottom: 6px;
+                font-weight: bold;
+            }
+
+            input {
+                width: 100%;
+                padding: 11px;
+
+                border: 1px solid #cbd5e1;
+                border-radius: 6px;
+
+                font-size: 14px;
+            }
+
+            input:focus {
+                outline: none;
+                border-color: #2459a9;
+                box-shadow: 0 0 0 3px rgba(36, 89, 169, 0.15);
+            }
+
+            /* Keterangan bobot */
+            .bobot {
+                margin-top: 4px;
+
+                color: #667085;
+                font-size: 12px;
+            }
+
+            /* Kelompok tombol */
+            .tombol-group {
+                display: flex;
+                grid-column: 1 / -1;
+                gap: 10px;
+                margin-top: 8px;
+            }
+
+            button {
+                flex: 1;
+                padding: 12px;
+
+                border: none;
+                border-radius: 6px;
+
+                color: white;
+                background-color: #2459a9;
+
+                font-size: 14px;
+                font-weight: bold;
+                cursor: pointer;
+
+                transition:
+                    background-color 0.3s ease,
+                    transform 0.3s ease;
+            }
+
+            button:hover {
+                background-color: #173f7a;
+                transform: translateY(-1px);
+            }
+
+            button[type="reset"] {
+                background-color: #64748b;
+            }
+
+            button[type="reset"]:hover {
+                background-color: #475569;
+            }
+
+            /* Pesan validasi */
+            #pesan {
+                min-height: 24px;
+                margin-top: 18px;
+
+                font-weight: bold;
+                line-height: 1.5;
+            }
+
+            .pesan-error {
+                color: #dc2626;
+            }
+
+            .pesan-sukses {
+                color: #15803d;
+            }
+
+            /* Bagian hasil */
+            .hasil {
+                margin-top: 26px;
+                padding-top: 22px;
+
+                border-top: 1px solid #e2e8f0;
+            }
+
+            .hasil h2 {
+                margin-top: 0;
+                color: #2459a9;
+                font-size: 21px;
+            }
+
+            .hasil-kosong {
+                padding: 16px;
+
+                border-radius: 6px;
+                color: #667085;
+                background-color: #f8fafc;
+                text-align: center;
+            }
+
+            /* Tabel ringkasan */
+            .table-wrapper {
+                overflow-x: auto;
+            }
+
+            table {
+                width: 100%;
+                border-collapse: collapse;
+            }
+
+            th,
+            td {
+                padding: 11px;
+                border: 1px solid #d8dee5;
+                text-align: left;
+            }
+
+            th {
+                width: 45%;
+                color: white;
+                background-color: #2459a9;
+            }
+
+            tbody tr:nth-child(even) {
+                background-color: #f8fafc;
+            }
+
+            /* Warna status */
+            .status-lulus {
+                color: #15803d;
+                font-weight: bold;
+            }
+
+            .status-tidak-lulus {
+                color: #dc2626;
+                font-weight: bold;
+            }
+
+            /* Tampilan layar kecil */
+            @media (max-width: 600px) {
+                body {
+                    padding: 15px;
+                }
+
+                .card {
+                    padding: 18px;
+                }
+
+                .form-nilai {
+                    display: block;
+                }
+
+                .form-group {
+                    margin-bottom: 15px;
+                }
+
+                .tombol-group {
+                    display: flex;
+                    flex-direction: column;
+                    margin-top: 0;
+                }
+
+                button {
+                    width: 100%;
+                }
+
+                h1 {
+                    font-size: 25px;
+                }
+
+                th,
+                td {
+                    padding: 9px;
+                    font-size: 14px;
+                }
+            }
+        </style>
+    </head>
+
+    <body>
+        <main class="card">
+            <h1>Kalkulator Nilai Mahasiswa</h1>
+
+            <p class="deskripsi">
+                Masukkan identitas dan nilai mahasiswa untuk menghitung nilai
+                akhir, predikat, serta status kelulusan.
+            </p>
+
+            <!-- Form input nilai -->
+            <form id="formNilai" class="form-nilai">
+                <!-- Input nama -->
+                <div class="form-group full">
+                    <label for="nama"> Nama mahasiswa </label>
+
+                    <input
+                        type="text"
+                        id="nama"
+                        name="nama"
+                        placeholder="Contoh: Andi Pratama"
+                    />
+                </div>
+
+                <!-- Input NIM -->
+                <div class="form-group full">
+                    <label for="nim"> NIM </label>
+
+                    <input
+                        type="text"
+                        id="nim"
+                        name="nim"
+                        placeholder="Contoh: 2310001"
+                    />
+                </div>
+
+                <!-- Nilai tugas -->
+                <div class="form-group">
+                    <label for="tugas"> Nilai tugas </label>
+
+                    <input
+                        type="number"
+                        id="tugas"
+                        name="tugas"
+                        min="0"
+                        max="100"
+                        step="0.01"
+                        placeholder="0–100"
+                    />
+
+                    <small class="bobot"> Bobot: 30% </small>
+                </div>
+
+                <!-- Nilai UTS -->
+                <div class="form-group">
+                    <label for="uts"> Nilai UTS </label>
+
+                    <input
+                        type="number"
+                        id="uts"
+                        name="uts"
+                        min="0"
+                        max="100"
+                        step="0.01"
+                        placeholder="0–100"
+                    />
+
+                    <small class="bobot"> Bobot: 30% </small>
+                </div>
+
+                <!-- Nilai UAS -->
+                <div class="form-group full">
+                    <label for="uas"> Nilai UAS </label>
+
+                    <input
+                        type="number"
+                        id="uas"
+                        name="uas"
+                        min="0"
+                        max="100"
+                        step="0.01"
+                        placeholder="0–100"
+                    />
+
+                    <small class="bobot"> Bobot: 40% </small>
+                </div>
+
+                <!-- Tombol -->
+                <div class="tombol-group">
+                    <button type="submit">Hitung Nilai Akhir</button>
+
+                    <button type="reset">Reset</button>
+                </div>
+            </form>
+
+            <!-- Pesan validasi -->
+            <p id="pesan" aria-live="polite"></p>
+
+            <!-- Bagian hasil -->
+            <section class="hasil">
+                <h2>Hasil Penilaian</h2>
+
+                <div id="hasilNilai" class="hasil-kosong">
+                    Nilai akhir dan predikat akan tampil di sini.
+                </div>
+            </section>
+        </main>
+
+        <script>
+            /*
+             * Mengambil elemen HTML berdasarkan id.
+             */
+            const formNilai = document.getElementById("formNilai");
+            const inputNama = document.getElementById("nama");
+            const inputNim = document.getElementById("nim");
+            const inputTugas = document.getElementById("tugas");
+            const inputUts = document.getElementById("uts");
+            const inputUas = document.getElementById("uas");
+
+            const pesan = document.getElementById("pesan");
+            const hasilNilai = document.getElementById("hasilNilai");
+
+            /*
+             * Function untuk menghitung nilai akhir.
+             *
+             * Nilai tugas memiliki bobot 30%.
+             * Nilai UTS memiliki bobot 30%.
+             * Nilai UAS memiliki bobot 40%.
+             */
+            function hitungNilaiAkhir(tugas, uts, uas) {
+                return tugas * 0.3 + uts * 0.3 + uas * 0.4;
+            }
+
+            /*
+             * Function untuk menentukan predikat.
+             *
+             * A: nilai >= 85
+             * B: nilai >= 75
+             * C: nilai >= 65
+             * D: nilai >= 50
+             * E: nilai < 50
+             */
+            function tentukanPredikat(nilai) {
+                if (nilai >= 85) {
+                    return "A";
+                } else if (nilai >= 75) {
+                    return "B";
+                } else if (nilai >= 65) {
+                    return "C";
+                } else if (nilai >= 50) {
+                    return "D";
+                } else {
+                    return "E";
+                }
+            }
+
+            /*
+             * Function untuk menentukan status kelulusan.
+             *
+             * Nilai akhir minimal 60 dinyatakan Lulus.
+             * Nilai akhir kurang dari 60 dinyatakan Tidak Lulus.
+             */
+            function tentukanStatus(nilai) {
+                if (nilai >= 60) {
+                    return "Lulus";
+                }
+
+                return "Tidak Lulus";
+            }
+
+            /*
+             * Function untuk menampilkan pesan error.
+             */
+            function tampilkanError(teks) {
+                pesan.textContent = teks;
+                pesan.className = "pesan-error";
+            }
+
+            /*
+             * Function untuk menampilkan pesan sukses.
+             */
+            function tampilkanSukses(teks) {
+                pesan.textContent = teks;
+                pesan.className = "pesan-sukses";
+            }
+
+            /*
+             * Function untuk membuat satu baris tabel.
+             */
+            function buatBarisTabel(label, nilai) {
+                const baris = document.createElement("tr");
+
+                const kolomLabel = document.createElement("th");
+                kolomLabel.textContent = label;
+
+                const kolomNilai = document.createElement("td");
+                kolomNilai.textContent = nilai;
+
+                baris.appendChild(kolomLabel);
+                baris.appendChild(kolomNilai);
+
+                return baris;
+            }
+
+            /*
+             * Event submit dijalankan ketika tombol
+             * Hitung Nilai Akhir ditekan.
+             */
+            formNilai.addEventListener("submit", function (event) {
+                /*
+                 * Mencegah form melakukan reload halaman.
+                 */
+                event.preventDefault();
+
+                /*
+                 * Mengambil data identitas.
+                 */
+                const nama = inputNama.value.trim();
+                const nim = inputNim.value.trim();
+
+                /*
+                 * Mengubah isi input nilai menjadi Number.
+                 */
+                const tugas = Number(inputTugas.value);
+                const uts = Number(inputUts.value);
+                const uas = Number(inputUas.value);
+
+                /*
+                 * Validasi nama.
+                 */
+                if (nama === "") {
+                    tampilkanError("Nama mahasiswa wajib diisi.");
+                    inputNama.focus();
+                    return;
+                }
+
+                /*
+                 * Validasi NIM.
+                 */
+                if (nim === "") {
+                    tampilkanError("NIM wajib diisi.");
+                    inputNim.focus();
+                    return;
+                }
+
+                /*
+                 * Validasi seluruh nilai.
+                 */
+                const semuaNilaiValid = [tugas, uts, uas].every(
+                    function (nilai) {
+                        return (
+                            Number.isFinite(nilai) && nilai >= 0 && nilai <= 100
+                        );
+                    },
+                );
+
+                if (!semuaNilaiValid) {
+                    tampilkanError(
+                        "Semua nilai harus diisi dalam rentang 0 sampai 100.",
+                    );
+                    return;
+                }
+
+                /*
+                 * Menghitung nilai akhir,
+                 * predikat, dan status.
+                 */
+                const nilaiAkhir = hitungNilaiAkhir(tugas, uts, uas);
+
+                const predikat = tentukanPredikat(nilaiAkhir);
+
+                const status = tentukanStatus(nilaiAkhir);
+
+                /*
+                 * Membuat tabel hasil.
+                 */
+                const tabel = document.createElement("table");
+                const badanTabel = document.createElement("tbody");
+
+                badanTabel.appendChild(buatBarisTabel("Nama mahasiswa", nama));
+
+                badanTabel.appendChild(buatBarisTabel("NIM", nim));
+
+                badanTabel.appendChild(
+                    buatBarisTabel("Nilai tugas (30%)", tugas.toFixed(2)),
+                );
+
+                badanTabel.appendChild(
+                    buatBarisTabel("Nilai UTS (30%)", uts.toFixed(2)),
+                );
+
+                badanTabel.appendChild(
+                    buatBarisTabel("Nilai UAS (40%)", uas.toFixed(2)),
+                );
+
+                badanTabel.appendChild(
+                    buatBarisTabel("Nilai akhir", nilaiAkhir.toFixed(2)),
+                );
+
+                badanTabel.appendChild(buatBarisTabel("Predikat", predikat));
+
+                const barisStatus = buatBarisTabel("Status", status);
+
+                const kolomStatus = barisStatus.lastElementChild;
+
+                if (status === "Lulus") {
+                    kolomStatus.className = "status-lulus";
+                } else {
+                    kolomStatus.className = "status-tidak-lulus";
+                }
+
+                badanTabel.appendChild(barisStatus);
+                tabel.appendChild(badanTabel);
+
+                /*
+                 * Menampilkan tabel pada halaman.
+                 */
+                hasilNilai.className = "";
+                hasilNilai.textContent = "";
+                hasilNilai.appendChild(tabel);
+
+                tampilkanSukses("Perhitungan nilai berhasil dilakukan.");
+            });
+
+            /*
+             * Event reset.
+             */
+            formNilai.addEventListener("reset", function () {
+                setTimeout(function () {
+                    pesan.textContent = "";
+                    pesan.className = "";
+
+                    hasilNilai.className = "hasil-kosong";
+                    hasilNilai.textContent =
+                        "Nilai akhir dan predikat akan tampil di sini.";
+
+                    inputNama.focus();
+                }, 0);
+            });
+        </script>
+    </body>
+</html>

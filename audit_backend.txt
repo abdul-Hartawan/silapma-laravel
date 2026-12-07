@@ -1,0 +1,2450 @@
+﻿===== FILE: app\Http\Controllers\Controller.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+abstract class Controller
+{
+    //
+}
+
+
+===== FILE: app\Http\Controllers\DashboardController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Faq;
+use App\Models\KategoriPengaduan;
+use App\Models\Pengaduan;
+use Illuminate\View\View;
+
+class DashboardController extends Controller
+{
+    public function mahasiswa(): View
+    {
+        $user = auth('mahasiswa')->user();
+        return view('mahasiswa.dashboard', [
+            'user' => $user,
+            'categories' => KategoriPengaduan::orderBy('id_kategori')->get(),
+            'pengaduan' => $user->pengaduan()->with(['kategori', 'tanggapan'])->latest('id_pengaduan')->get(),
+            'faqs' => Faq::with('kategori')->latest('id_faq')->get(),
+        ]);
+    }
+
+    public function petugas(): View
+    {
+        $user = auth('petugas')->user();
+        return view('petugas.dashboard', [
+            'user' => $user,
+            'category' => $user->kategori,
+            'pengaduan' => Pengaduan::with(['mahasiswa', 'kategori', 'tanggapan'])
+                ->where('id_kategori', $user->id_kategori)->latest('id_pengaduan')->get(),
+        ]);
+    }
+}
+
+
+===== FILE: app\Http\Controllers\MahasiswaAuthController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Mahasiswa;
+use App\Services\AuthTokenService;
+use App\Services\LegacyPasswordService;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\View\View;
+
+class MahasiswaAuthController extends Controller
+{
+    public function showLogin(): View
+    {
+        return view('auth.mahasiswa-login');
+    }
+
+    public function login(Request $request, LegacyPasswordService $passwords): RedirectResponse
+    {
+        $data = $request->validate([
+            'nim' => ['required', 'string', 'max:10'],
+            'password' => ['required', 'string'],
+            'remember' => ['nullable', 'boolean'],
+        ]);
+
+        $user = Mahasiswa::where('nim', $data['nim'])
+            ->where('status_mhs', 'aktif')
+            ->first();
+
+        if (!$user || !$passwords->verifyAndUpgrade($user, $data['password']) || $user->kode_otp) {
+            return back()
+                ->withInput($request->only('nim', 'remember'))
+                ->withErrors(['nim' => 'NIM atau password tidak valid.']);
+        }
+
+        // Durasi cookie remember diatur menjadi 10.080 menit pada config/auth.php.
+        Auth::guard('mahasiswa')->login($user, $request->boolean('remember'));
+        $request->session()->regenerate();
+
+        return redirect()->intended(route('mahasiswa.dashboard'));
+    }
+
+    public function showRegister(): View
+    {
+        return view('auth.mahasiswa-register');
+    }
+
+    public function register(
+        Request $request,
+        AuthTokenService $tokens
+    ): RedirectResponse {
+        $data = $request->validate(
+            [
+                'nim' => [
+                    'required',
+                    'string',
+                    'max:10',
+                    'unique:mahasiswa,nim',
+                ],
+                'nama_mhs' => [
+                    'required',
+                    'string',
+                    'max:100',
+                ],
+                'jk' => [
+                    'required',
+                    'in:L,P',
+                ],
+                'angkatan' => [
+                    'required',
+                    'integer',
+                    'digits:4',
+                ],
+                'semester' => [
+                    'required',
+                    'integer',
+                    'between:1,14',
+                ],
+                'kelas' => [
+                    'required',
+                    'string',
+                    'max:10',
+                ],
+                'no_hp' => [
+                    'required',
+                    'string',
+                    'max:15',
+                ],
+                'alamat' => [
+                    'required',
+                    'string',
+                    'max:100',
+                ],
+                'email' => [
+                    'required',
+                    'email',
+                    'max:100',
+                    'unique:mahasiswa,email',
+                ],
+                'password' => [
+                    'required',
+                    'string',
+                    'min:6',
+                    'confirmed',
+                ],
+            ],
+            [
+                'nim.required' => 'NIM wajib diisi.',
+                'nim.max' => 'NIM maksimal terdiri dari :max karakter.',
+                'nim.unique' => 'NIM tersebut sudah terdaftar.',
+
+                'nama_mhs.required' => 'Nama lengkap wajib diisi.',
+                'nama_mhs.max' => 'Nama lengkap maksimal :max karakter.',
+
+                'jk.required' => 'Jenis kelamin wajib dipilih.',
+                'jk.in' => 'Jenis kelamin yang dipilih tidak valid.',
+
+                'angkatan.required' => 'Angkatan wajib diisi.',
+                'angkatan.integer' => 'Angkatan harus berupa angka.',
+                'angkatan.digits' => 'Angkatan harus terdiri dari :digits digit.',
+
+                'semester.required' => 'Semester wajib dipilih.',
+                'semester.integer' => 'Semester harus berupa angka.',
+                'semester.between' => 'Semester harus berada antara :min sampai :max.',
+
+                'kelas.required' => 'Kelas wajib diisi.',
+                'kelas.max' => 'Kelas maksimal :max karakter.',
+
+                'no_hp.required' => 'Nomor HP wajib diisi.',
+                'no_hp.max' => 'Nomor HP maksimal :max karakter.',
+
+                'alamat.required' => 'Alamat wajib diisi.',
+                'alamat.max' => 'Alamat maksimal :max karakter.',
+
+                'email.required' => 'Email wajib diisi.',
+                'email.email' => 'Format email tidak valid.',
+                'email.unique' => 'Email tersebut sudah terdaftar.',
+
+                'password.required' => 'Password wajib diisi.',
+                'password.min' => 'Password minimal :min karakter.',
+                'password.confirmed' => 'Konfirmasi password tidak cocok.',
+            ],
+            [
+                'nim' => 'NIM',
+                'nama_mhs' => 'nama lengkap',
+                'jk' => 'jenis kelamin',
+                'angkatan' => 'angkatan',
+                'semester' => 'semester',
+                'kelas' => 'kelas',
+                'no_hp' => 'nomor HP',
+                'alamat' => 'alamat',
+                'email' => 'Email',
+                'password' => 'password',
+                'password_confirmation' => 'konfirmasi password',
+            ]
+        );
+
+        $user = Mahasiswa::create([
+            'nim' => $data['nim'],
+            'nama_mhs' => $data['nama_mhs'],
+            'jenis_kelamin' => $data['jk'],
+            'angkatan' => $data['angkatan'],
+            'semester' => $data['semester'],
+            'kelas' => $data['kelas'],
+            'no_hp' => $data['no_hp'],
+            'alamat' => $data['alamat'],
+            'status_mhs' => 'aktif',
+            'email' => $data['email'],
+            'password' => Hash::make($data['password']),
+            'verifikasi_email' => now()->toDateString(),
+            'kode_otp' => null,
+        ]);
+
+        $otp = $tokens->issue($user, 'mahasiswa', 'registration');
+
+        $this->sendOtpEmail($user, $otp, 'registration');
+
+        session([
+            'pending_registration_id' => $user->getKey(),
+        ]);
+
+        return redirect()
+            ->route('mahasiswa.verify.show')
+            ->with('status', 'Kode OTP telah dikirim ke email Anda.');
+    }
+
+
+    private function sendOtpEmail(Mahasiswa $user, string $otp, string $purpose): void
+    {
+        $isRegistration = $purpose === 'registration';
+
+        Mail::send('emails.otp', [
+            'subject' => $isRegistration ? 'Verifikasi Akun SILAPMA' : 'Reset Password SILAPMA',
+            'heading' => $isRegistration ? 'Verifikasi akun mahasiswa' : 'Verifikasi reset password',
+            'recipientName' => $user->nama_mhs,
+            'intro' => $isRegistration
+                ? 'Gunakan kode OTP berikut untuk menyelesaikan verifikasi akun SILAPMA Anda.'
+                : 'Gunakan kode OTP berikut untuk melanjutkan proses pembuatan password baru.',
+            'otp' => $otp,
+            'expiresIn' => 10,
+        ], function ($message) use ($user, $isRegistration): void {
+            $message->to($user->email)->subject($isRegistration ? 'Verifikasi Akun SILAPMA' : 'Reset Password SILAPMA');
+        });
+    }
+
+    public function showVerify(): View
+    {
+        abort_unless(session()->has('pending_registration_id'), 404);
+        return view('auth.verify-otp');
+    }
+
+    public function verify(Request $request, AuthTokenService $tokens): RedirectResponse
+    {
+        $data = $request->validate(['otp' => ['required', 'digits:6']]);
+        $user = Mahasiswa::findOrFail(session('pending_registration_id'));
+
+        if (!$tokens->consume($user, 'mahasiswa', 'registration', $data['otp'])) {
+            return back()->withErrors(['otp' => 'Kode OTP tidak valid atau sudah kedaluwarsa.']);
+        }
+
+        $user->forceFill([
+            'kode_otp' => null,
+            'verifikasi_email' => now()->toDateString(),
+        ])->save();
+
+        session()->forget('pending_registration_id');
+
+        return redirect()->route('mahasiswa.login')->with('status', 'Akun berhasil diverifikasi. Silakan login.');
+    }
+
+    public function logout(Request $request): RedirectResponse
+    {
+        Auth::guard('mahasiswa')->logout();
+        $request->session()->invalidate();
+        $request->session()->regenerateToken();
+
+        return redirect()->route('mahasiswa.login');
+    }
+}
+
+
+===== FILE: app\Http\Controllers\MahasiswaController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Faq;
+use App\Models\KategoriPengaduan;
+use App\Models\Mahasiswa;
+use App\Models\Pengaduan;
+use App\Services\EvidenceStorageService;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\Rule;
+use Illuminate\View\View;
+use Symfony\Component\HttpFoundation\StreamedResponse;
+
+class MahasiswaController extends Controller
+{
+    public function dashboard(): View
+    {
+        $user = auth('mahasiswa')->user();
+        $complaints = $user->pengaduan()
+            ->with(['kategori', 'tanggapan.petugas'])
+            ->latest('id_pengaduan')
+            ->get();
+
+        $stats = $complaints->groupBy('status_pengaduan')->map->count();
+        $activeCount = $complaints
+            ->whereIn('status_pengaduan', ['pending', 'diproses'])
+            ->count();
+
+        $nameParts = preg_split('/\s+/', trim($user->nama_mhs));
+        $initials = collect($nameParts)
+            ->filter()
+            ->take(2)
+            ->map(fn(string $part): string => strtoupper(substr($part, 0, 1)))
+            ->implode('');
+
+        $pengaduanListAlpine = $complaints->map(function (Pengaduan $item): array {
+            $fileName = blank($item->file_bukti)
+                ? ''
+                : basename($item->file_bukti);
+
+            return [
+                'id' => $item->id_pengaduan,
+                'judul' => $item->judul_pengaduan,
+                'kategori' => $item->kategori?->nama_kategori ?? 'Tanpa Kategori',
+                'kategori_id' => $item->id_kategori,
+                'status' => ucfirst(str_replace('_', ' ', $item->status_pengaduan)),
+                'tanggal' => optional($item->tanggal_pengaduan)->format('d M Y'),
+                'isi' => $item->isi_pengaduan,
+                'file_bukti' => $fileName,
+                'preview_url' => $fileName
+                    ? route('mahasiswa.pengaduan.evidence.preview', $item->id_pengaduan)
+                    : null,
+                'download_url' => $fileName
+                    ? route('mahasiswa.pengaduan.evidence', $item->id_pengaduan)
+                    : null,
+                'tanggapan' => $item->tanggapan
+                    ->sortByDesc('id_tanggapan')
+                    ->first()?->tanggapan ?? '',
+            ];
+        })->values();
+
+        $faqListAlpine = Faq::with('kategori')
+            ->orderBy('id_faq')
+            ->get()
+            ->map(fn(Faq $item): array => [
+                'kategori' => $item->kategori?->nama_kategori ?? 'Lainnya',
+                'q' => $item->pertanyaan,
+                'a' => $item->jawaban,
+            ])
+            ->values();
+
+        return view('mahasiswa.dashboard', [
+            'user' => $user,
+            'categories' => KategoriPengaduan::orderBy('id_kategori')->get(),
+            'complaints' => $complaints,
+            'faqs' => Faq::with('kategori')->orderBy('id_faq')->get(),
+            'pengaduanListAlpine' => $pengaduanListAlpine,
+            'faqListAlpine' => $faqListAlpine,
+            'activeCount' => $activeCount,
+            'initials' => $initials ?: 'M',
+            'stats' => [
+                'pending' => $stats->get('pending', 0),
+                'diproses' => $stats->get('diproses', 0),
+                'selesai' => $stats->get('selesai', 0),
+                'tidak_valid' => $stats->get('tidak_valid', 0),
+            ],
+        ]);
+    }
+
+    public function store(Request $request, EvidenceStorageService $files): RedirectResponse
+    {
+        $user = auth('mahasiswa')->user();
+
+        abort_if(
+            $user->pengaduan()->active()->count() >= 3,
+            422,
+            'Maksimal 3 pengaduan aktif dapat dimiliki sekaligus.'
+        );
+
+        $data = $request->validate($this->rules());
+        $data['id_mhs'] = $user->id_mhs;
+        $data['status_pengaduan'] = 'pending';
+        $data['tanggal_pengaduan'] = now()->toDateString();
+        $data['file_bukti'] = '';
+
+        $uploadedFile = $request->file('file_bukti');
+
+        if (
+            $uploadedFile instanceof \Illuminate\Http\UploadedFile
+            && $uploadedFile->getError() !== UPLOAD_ERR_NO_FILE
+        ) {
+            if (! $uploadedFile->isValid()) {
+                return back()
+                    ->withErrors([
+                        'file_bukti' => 'File bukti gagal diupload. Kode PHP: ' . $uploadedFile->getError(),
+                    ])
+                    ->withInput();
+            }
+
+            $data['file_bukti'] = $files->store($uploadedFile);
+        }
+
+        Pengaduan::create($data);
+
+        return redirect()
+            ->route('mahasiswa.dashboard', ['page' => 'riwayat'])
+            ->with('success_message', 'Pengaduan Baru Berhasil Ditambahkan');
+    }
+
+
+    public function show(Pengaduan $pengaduan): View
+    {
+        $this->ensureOwner($pengaduan);
+        return view('mahasiswa.pengaduan-show', [
+            'complaint' => $pengaduan->load(['kategori', 'tanggapan.petugas']),
+        ]);
+    }
+
+    public function edit(Pengaduan $pengaduan): View
+    {
+        $this->ensureOwner($pengaduan);
+        abort_unless($pengaduan->status_pengaduan === 'pending', 422, 'Pengaduan yang sedang diproses atau selesai tidak dapat diubah.');
+        return view('mahasiswa.pengaduan-edit', [
+            'complaint' => $pengaduan,
+            'categories' => KategoriPengaduan::orderBy('id_kategori')->get(),
+        ]);
+    }
+
+    public function update(
+        Request $request,
+        Pengaduan $pengaduan,
+        EvidenceStorageService $files
+    ): RedirectResponse {
+        $this->ensureOwner($pengaduan);
+
+        abort_unless(
+            $pengaduan->status_pengaduan === 'pending',
+            422,
+            'Pengaduan yang sedang diproses atau selesai tidak dapat diubah.'
+        );
+
+        $data = $request->validate($this->rules());
+        $uploadedFile = $request->file('file_bukti');
+
+        if (
+            $uploadedFile instanceof \Illuminate\Http\UploadedFile
+            && $uploadedFile->getError() !== UPLOAD_ERR_NO_FILE
+        ) {
+            if (! $uploadedFile->isValid()) {
+                return back()
+                    ->withErrors([
+                        'file_bukti' => 'File bukti gagal diupload. Kode PHP: ' . $uploadedFile->getError(),
+                    ])
+                    ->withInput();
+            }
+
+            $oldPath = $pengaduan->file_bukti;
+            $data['file_bukti'] = $files->store($uploadedFile);
+            $files->delete($oldPath);
+        } else {
+            unset($data['file_bukti']);
+        }
+
+        $pengaduan->update($data);
+
+        return redirect()
+            ->route('mahasiswa.dashboard', ['page' => 'riwayat'])
+            ->with('success_message', 'Pengaduan Berhasil Di Edit');
+    }
+
+    public function destroy(
+        Pengaduan $pengaduan,
+        EvidenceStorageService $files
+    ): RedirectResponse {
+        $this->ensureOwner($pengaduan);
+
+        abort_unless(
+            $pengaduan->status_pengaduan === 'pending',
+            422,
+            'Pengaduan tidak dapat dihapus karena status sudah berubah.'
+        );
+
+        $files->delete($pengaduan->file_bukti);
+        $pengaduan->delete();
+
+        return redirect()
+            ->route('mahasiswa.dashboard', ['page' => 'riwayat'])
+            ->with('success_message', 'Pengaduan Berhasil Dihapus');
+    }
+
+
+    public function downloadEvidence(Pengaduan $pengaduan): StreamedResponse
+    {
+        $this->ensureOwner($pengaduan);
+        abort_if(blank($pengaduan->file_bukti) || !Storage::disk('local')->exists($pengaduan->file_bukti), 404);
+        return Storage::disk('local')->download($pengaduan->file_bukti, basename($pengaduan->file_bukti));
+    }
+
+    public function previewEvidence(Pengaduan $pengaduan): \Symfony\Component\HttpFoundation\BinaryFileResponse
+    {
+        $this->ensureOwner($pengaduan);
+
+        abort_if(
+            blank($pengaduan->file_bukti)
+                || ! Storage::disk('local')->exists($pengaduan->file_bukti),
+            404
+        );
+
+        $absolutePath = Storage::disk('local')->path($pengaduan->file_bukti);
+        $filename = basename($pengaduan->file_bukti);
+        $mimeType = Storage::disk('local')->mimeType($pengaduan->file_bukti)
+            ?: 'application/octet-stream';
+
+        return response()->file($absolutePath, [
+            'Content-Type' => $mimeType,
+            'Content-Disposition' => 'inline; filename="' . addslashes($filename) . '"',
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
+    }
+
+
+
+    public function updateProfile(Request $request): RedirectResponse
+    {
+        $user = auth('mahasiswa')->user();
+        $data = $request->validate([
+            'no_hp' => ['required', 'string', 'max:15'],
+            'kelas' => ['required', 'string', 'max:10'],
+            'alamat' => ['required', 'string', 'max:100'],
+        ]);
+        $user->update($data);
+        return back()->with('status', 'Profil berhasil diperbarui.');
+    }
+
+    public function changePassword(Request $request): RedirectResponse
+    {
+        $user = auth('mahasiswa')->user();
+        $data = $request->validate([
+            'old_password' => ['required', 'string'],
+            'new_password' => ['required', 'string', 'min:6', 'confirmed'],
+        ]);
+        if (!Hash::check($data['old_password'], $user->password)) {
+            return back()->withErrors(['old_password' => 'Password lama tidak sesuai.']);
+        }
+        $user->update(['password' => Hash::make($data['new_password'])]);
+        return back()->with('status', 'Password berhasil diperbarui.');
+    }
+
+    private function ensureOwner(Pengaduan $pengaduan): void
+    {
+        abort_unless((int) $pengaduan->id_mhs === (int) auth('mahasiswa')->id(), 403);
+    }
+
+    private function rules(): array
+    {
+        return [
+            'judul_pengaduan' => ['required', 'string', 'max:150'],
+            'id_kategori' => ['required', 'integer', Rule::exists('kategori_pengaduan', 'id_kategori')],
+            'isi_pengaduan' => ['required', 'string', 'min:10'],
+            'file_bukti' => ['nullable', 'file', 'mimes:jpg,jpeg,png,pdf', 'max:5120'],
+        ];
+    }
+}
+
+
+===== FILE: app\Http\Controllers\PasswordResetController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Mahasiswa;
+use App\Services\AuthTokenService;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\View\View;
+
+class PasswordResetController extends Controller
+{
+    public function showRequest(): View
+    {
+        return view('auth.forgot-password');
+    }
+
+    public function sendOtp(Request $request, AuthTokenService $tokens): RedirectResponse
+    {
+        $data = $request->validate([
+            'nim' => ['required', 'string', 'max:10'],
+            'email' => ['required', 'email', 'max:100'],
+        ]);
+
+        $user = Mahasiswa::where('nim', $data['nim'])
+            ->where('email', $data['email'])
+            ->where('status_mhs', 'aktif')
+            ->first();
+
+        if (!$user) {
+            return back()->withInput()->withErrors(['email' => 'Data mahasiswa tidak ditemukan.']);
+        }
+
+        $otp = $tokens->issue($user, 'mahasiswa', 'password_reset');
+
+        Mail::send('emails.otp', [
+            'subject' => 'Reset Password SILAPMA',
+            'heading' => 'Verifikasi reset password',
+            'recipientName' => $user->nama_mhs,
+            'intro' => 'Gunakan kode OTP berikut untuk melanjutkan proses pembuatan password baru.',
+            'otp' => $otp,
+            'expiresIn' => 10,
+        ], function ($message) use ($user): void {
+            $message->to($user->email)->subject('Reset Password SILAPMA');
+        });
+
+        session([
+            'pending_password_reset_id' => $user->getKey(),
+            'password_reset_otp_verified' => false,
+        ]);
+
+        return redirect()
+            ->route('mahasiswa.password.reset.verify.show')
+            ->with('status', 'Kode OTP reset telah dikirim ke email Anda.');
+    }
+
+    public function showVerify(): View
+    {
+        abort_unless(session()->has('pending_password_reset_id'), 404);
+        return view('auth.reset-password');
+    }
+
+    public function verifyOtp(Request $request, AuthTokenService $tokens): RedirectResponse
+    {
+        $data = $request->validate(['otp' => ['required', 'digits:6']]);
+        $user = Mahasiswa::findOrFail(session('pending_password_reset_id'));
+
+        if (!$tokens->consume($user, 'mahasiswa', 'password_reset', $data['otp'])) {
+            return back()->withErrors(['otp' => 'Kode OTP tidak valid atau sudah kedaluwarsa.']);
+        }
+
+        session(['password_reset_otp_verified' => true]);
+
+        return redirect()->route('mahasiswa.password.reset.new.show');
+    }
+
+    public function showNewPassword(): View
+    {
+        abort_unless(
+            session()->has('pending_password_reset_id')
+                && session('password_reset_otp_verified') === true,
+            404
+        );
+
+        return view('auth.new-password');
+    }
+
+    public function resetPassword(Request $request): RedirectResponse
+    {
+        abort_unless(
+            session()->has('pending_password_reset_id')
+                && session('password_reset_otp_verified') === true,
+            403
+        );
+
+        $data = $request->validate([
+            'password' => ['required', 'string', 'min:6', 'confirmed'],
+        ]);
+
+        $user = Mahasiswa::findOrFail(session('pending_password_reset_id'));
+        $user->forceFill([
+            'password' => Hash::make($data['password']),
+            'kode_otp' => null,
+        ])->save();
+
+        session()->forget([
+            'pending_password_reset_id',
+            'password_reset_otp_verified',
+        ]);
+
+        return redirect()->route('mahasiswa.login')->with('status', 'Password berhasil diubah. Silakan login.');
+    }
+}
+
+
+===== FILE: app\Http\Controllers\PetugasAuthController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\KategoriPengaduan;
+use App\Models\Petugas;
+use App\Services\LegacyPasswordService;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\View\View;
+
+class PetugasAuthController extends Controller
+{
+    public function showLogin(): View
+    {
+        return view('auth.petugas-login');
+    }
+
+    public function login(Request $request, LegacyPasswordService $passwords): RedirectResponse
+    {
+        $data = $request->validate(['nip' => ['required', 'string', 'max:18'], 'password' => ['required', 'string']]);
+        $user = Petugas::where('nip', $data['nip'])->first();
+
+        if (!$user || !$passwords->verifyAndUpgrade($user, $data['password'])) {
+            return back()->withInput($request->only('nip'))->withErrors(['nip' => 'NIP atau password tidak valid.']);
+        }
+
+        Auth::guard('petugas')->login($user);
+        $request->session()->regenerate();
+        return redirect()->intended(route('petugas.dashboard'));
+    }
+
+    public function showRegister(): View
+    {
+        return view('auth.petugas-register', ['categories' => KategoriPengaduan::orderBy('id_kategori')->get()]);
+    }
+
+    public function register(Request $request): RedirectResponse
+    {
+        $data = $request->validate([
+            'nip' => ['required', 'string', 'max:18', 'unique:petugas,nip'],
+            'nama_petugas' => ['required', 'string', 'max:100'],
+            'jabatan' => ['required', 'string', 'max:50'],
+            'id_kategori' => ['required', 'integer', 'exists:kategori_pengaduan,id_kategori'],
+            'no_hp' => ['required', 'string', 'max:15'],
+            'email' => ['required', 'email', 'max:100', 'unique:petugas,email'],
+            'password' => ['required', 'string', 'min:6', 'confirmed'],
+        ]);
+
+        Petugas::create([
+            ...$data,
+            'password' => Hash::make($data['password']),
+            'verifikasi_email' => now()->toDateString(),
+        ]);
+
+        return redirect()->route('petugas.login')->with('status', 'Registrasi petugas berhasil. Silakan login.');
+    }
+
+    public function logout(Request $request): RedirectResponse
+    {
+        Auth::guard('petugas')->logout();
+        $request->session()->invalidate();
+        $request->session()->regenerateToken();
+        return redirect()->route('petugas.login');
+    }
+}
+
+
+===== FILE: app\Http\Controllers\PetugasController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\AuditLog;
+use App\Models\Faq;
+use App\Models\KategoriPengaduan;
+use App\Models\Pengaduan;
+use App\Models\Petugas;
+use App\Models\Tanggapan;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
+use Illuminate\View\View;
+
+class PetugasController extends Controller
+{
+    public function dashboard(Request $request): View
+    {
+        $user = $this->user();
+        $baseQuery = Pengaduan::query()->where('id_kategori', $user->id_kategori);
+        $stats = (clone $baseQuery)->get()->groupBy('status_pengaduan')->map->count();
+        $status = $request->string('status')->toString();
+        $search = trim($request->string('q')->toString());
+        $complaints = (clone $baseQuery)
+            ->with(['mahasiswa', 'kategori', 'tanggapan.petugas'])
+            ->when(in_array($status, ['pending', 'diproses', 'selesai', 'tidak_valid'], true), fn ($query) => $query->where('status_pengaduan', $status))
+            ->when($search !== '', fn ($query) => $query->where(function ($query) use ($search): void {
+                $query->where('judul_pengaduan', 'like', "%{$search}%")
+                    ->orWhere('isi_pengaduan', 'like', "%{$search}%");
+            }))
+            ->latest('tanggal_pengaduan')->latest('id_pengaduan')->get();
+
+        return view('petugas.dashboard', [
+            'user' => $user,
+            'category' => $user->kategori,
+            'complaints' => $complaints,
+            'faqs' => Faq::with('kategori')->where('id_kategori', $user->id_kategori)->latest('id_faq')->get(),
+            'staff' => Petugas::with('kategori')->where('id_kategori', $user->id_kategori)->orderBy('nama_petugas')->get(),
+            'stats' => [
+                'total_ditangani' => $stats->get('selesai', 0) + $stats->get('tidak_valid', 0),
+                'pending' => $stats->get('pending', 0),
+                'diproses' => $stats->get('diproses', 0),
+                'selesai' => $stats->get('selesai', 0),
+                'tidak_valid' => $stats->get('tidak_valid', 0),
+            ],
+            'filters' => ['status' => $status, 'q' => $search],
+        ]);
+    }
+
+    public function show(Pengaduan $pengaduan): View
+    {
+        $this->ensureCategory($pengaduan);
+        return view('petugas.pengaduan-show', ['complaint' => $pengaduan->load(['mahasiswa', 'kategori', 'tanggapan.petugas'])]);
+    }
+
+    public function markProcessed(Pengaduan $pengaduan): RedirectResponse
+    {
+        $this->ensureCategory($pengaduan);
+        abort_unless($pengaduan->status_pengaduan === 'pending', 422, 'Pengaduan ini tidak lagi berstatus pending.');
+        $pengaduan->update(['status_pengaduan' => 'diproses']);
+        $this->audit('complaint.processed', $pengaduan, ['from' => 'pending', 'to' => 'diproses']);
+        return back()->with('status', 'Pengaduan ditandai sebagai diproses.');
+    }
+
+    public function resolve(Request $request, Pengaduan $pengaduan): RedirectResponse
+    {
+        $this->ensureCategory($pengaduan);
+        abort_unless(in_array($pengaduan->status_pengaduan, ['pending', 'diproses'], true), 422, 'Pengaduan ini sudah final.');
+        $data = $request->validate(['tanggapan' => ['required', 'string', 'min:5', 'max:5000']]);
+        DB::transaction(function () use ($pengaduan, $data): void {
+            $pengaduan->update(['status_pengaduan' => 'selesai']);
+            Tanggapan::create(['id_pengaduan' => $pengaduan->id_pengaduan, 'id_petugas' => $this->user()->id_petugas, 'tanggal_tanggapan' => now()->toDateString(), 'tanggapan' => $data['tanggapan']]);
+            $this->audit('complaint.resolved', $pengaduan, ['to' => 'selesai']);
+        });
+        return redirect()->route('petugas.pengaduan.show', $pengaduan)->with('status', 'Pengaduan berhasil diselesaikan.');
+    }
+
+    public function invalidate(Request $request, Pengaduan $pengaduan): RedirectResponse
+    {
+        $this->ensureCategory($pengaduan);
+        abort_unless(in_array($pengaduan->status_pengaduan, ['pending', 'diproses'], true), 422, 'Pengaduan ini sudah final.');
+        $data = $request->validate(['alasan' => ['required', 'string', 'min:5', 'max:5000']]);
+        DB::transaction(function () use ($pengaduan, $data): void {
+            $pengaduan->update(['status_pengaduan' => 'tidak_valid']);
+            Tanggapan::create(['id_pengaduan' => $pengaduan->id_pengaduan, 'id_petugas' => $this->user()->id_petugas, 'tanggal_tanggapan' => now()->toDateString(), 'tanggapan' => $data['alasan']]);
+            $this->audit('complaint.invalidated', $pengaduan, ['to' => 'tidak_valid']);
+        });
+        return redirect()->route('petugas.pengaduan.show', $pengaduan)->with('status', 'Pengaduan ditandai tidak valid.');
+    }
+
+    public function storeFaq(Request $request): RedirectResponse
+    {
+        $user = $this->user();
+        $data = $request->validate(['pertanyaan' => ['required', 'string', 'max:255'], 'jawaban' => ['required', 'string']]);
+        $faq = Faq::create([...$data, 'id_petugas' => $user->id_petugas, 'id_kategori' => $user->id_kategori]);
+        $this->audit('faq.created', $faq, ['id_kategori' => $user->id_kategori]);
+        return back()->with('status', 'FAQ berhasil ditambahkan.');
+    }
+
+    public function updateFaq(Request $request, Faq $faq): RedirectResponse
+    {
+        $this->ensureFaq($faq);
+        $data = $request->validate(['pertanyaan' => ['required', 'string', 'max:255'], 'jawaban' => ['required', 'string']]);
+        $faq->update($data);
+        $this->audit('faq.updated', $faq, ['fields' => array_keys($data)]);
+        return back()->with('status', 'FAQ berhasil diperbarui.');
+    }
+
+    public function destroyFaq(Faq $faq): RedirectResponse
+    {
+        $this->ensureFaq($faq);
+        $faq->delete();
+        $this->audit('faq.deleted', $faq, []);
+        return back()->with('status', 'FAQ berhasil dihapus.');
+    }
+
+    public function storeStaff(Request $request): RedirectResponse
+    {
+        $user = $this->user();
+        $data = $request->validate($this->staffRules());
+        $staff = Petugas::create([...$data, 'id_kategori' => $user->id_kategori, 'password' => Hash::make($data['password']), 'verifikasi_email' => now()->toDateString()]);
+        $this->audit('staff.created', $staff, ['id_kategori' => $user->id_kategori]);
+        return back()->with('status', 'Data petugas berhasil ditambahkan.');
+    }
+
+    public function updateStaff(Request $request, Petugas $petugas): RedirectResponse
+    {
+        $this->ensureStaff($petugas);
+        $rules = $this->staffRules($petugas);
+        $data = $request->validate($rules);
+        $payload = collect($data)->except('password')->all();
+        if (filled($data['password'] ?? null)) {
+            $payload['password'] = Hash::make($data['password']);
+        }
+        $petugas->update($payload);
+        $this->audit('staff.updated', $petugas, ['fields' => array_keys($payload)]);
+        return back()->with('status', 'Data petugas berhasil diperbarui.');
+    }
+
+    public function destroyStaff(Petugas $petugas): RedirectResponse
+    {
+        $this->ensureStaff($petugas);
+        abort_if((int) $petugas->id_petugas === (int) $this->user()->id_petugas, 422, 'Anda tidak dapat menghapus akun sendiri.');
+        abort_if($petugas->tanggapan()->exists() || $petugas->faq()->exists(), 422, 'Petugas yang memiliki riwayat tanggapan atau FAQ tidak dapat dihapus.');
+        $petugas->delete();
+        $this->audit('staff.deleted', $petugas, []);
+        return back()->with('status', 'Data petugas berhasil dihapus.');
+    }
+
+    private function user(): Petugas
+    {
+        return auth('petugas')->user();
+    }
+
+    private function ensureCategory(Pengaduan $pengaduan): void
+    {
+        abort_unless((int) $pengaduan->id_kategori === (int) $this->user()->id_kategori, 403);
+    }
+
+    private function ensureFaq(Faq $faq): void
+    {
+        abort_unless((int) $faq->id_kategori === (int) $this->user()->id_kategori && (int) $faq->id_petugas === (int) $this->user()->id_petugas, 403);
+    }
+
+    private function ensureStaff(Petugas $petugas): void
+    {
+        abort_unless((int) $petugas->id_kategori === (int) $this->user()->id_kategori, 403);
+    }
+
+    private function audit(string $action, object $record, array $metadata): void
+    {
+        AuditLog::create([
+            'actor_type' => 'petugas',
+            'actor_id' => $this->user()->id_petugas,
+            'action' => $action,
+            'auditable_type' => $record::class,
+            'auditable_id' => $record->getKey(),
+            'metadata' => $metadata,
+            'created_at' => now(),
+        ]);
+    }
+
+    private function staffRules(?Petugas $petugas = null): array
+    {
+        return [
+            'nip' => ['required', 'string', 'max:18', Rule::unique('petugas', 'nip')->ignore($petugas?->id_petugas, 'id_petugas')],
+            'nama_petugas' => ['required', 'string', 'max:100'],
+            'jabatan' => ['required', 'string', 'max:50'],
+            'no_hp' => ['required', 'string', 'max:15'],
+            'email' => ['required', 'email', 'max:100', Rule::unique('petugas', 'email')->ignore($petugas?->id_petugas, 'id_petugas')],
+            'password' => [$petugas ? 'nullable' : 'required', 'string', 'min:6'],
+        ];
+    }
+}
+
+
+===== FILE: app\Http\Middleware\EnsureGuard.php =====
+<?php
+
+namespace App\Http\Middleware;
+
+use Closure;
+use Illuminate\Http\Request;
+use Symfony\Component\HttpFoundation\Response;
+
+class EnsureGuard
+{
+    public function handle(Request $request, Closure $next, string $guard): Response
+    {
+        if (!auth($guard)->check()) {
+            return redirect()->route($guard === 'petugas' ? 'petugas.login' : 'mahasiswa.login');
+        }
+
+        return $next($request);
+    }
+}
+
+
+===== FILE: app\Models\AuditLog.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class AuditLog extends Model
+{
+    public $timestamps = false;
+    protected $fillable = ['actor_type', 'actor_id', 'action', 'auditable_type', 'auditable_id', 'metadata', 'created_at'];
+    protected function casts(): array
+    {
+        return ['actor_id' => 'integer', 'auditable_id' => 'integer', 'metadata' => 'array', 'created_at' => 'datetime'];
+    }
+}
+
+
+===== FILE: app\Models\AuthToken.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+
+class AuthToken extends Model
+{
+    public $timestamps = false;
+    protected $table = 'auth_tokens';
+    protected $fillable = ['user_type', 'user_id', 'purpose', 'token_hash', 'expires_at', 'consumed_at', 'attempts'];
+    protected function casts(): array
+    {
+        return ['user_id' => 'integer', 'expires_at' => 'datetime', 'consumed_at' => 'datetime', 'attempts' => 'integer', 'created_at' => 'datetime'];
+    }
+
+    public function mahasiswa(): BelongsTo
+    {
+        return $this->belongsTo(Mahasiswa::class, 'user_id', 'id_mhs');
+    }
+
+    public function petugas(): BelongsTo
+    {
+        return $this->belongsTo(Petugas::class, 'user_id', 'id_petugas');
+    }
+}
+
+
+===== FILE: app\Models\Faq.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+
+class Faq extends Model
+{
+    protected $table = 'faq';
+    protected $primaryKey = 'id_faq';
+    public $timestamps = false;
+    protected $fillable = ['id_petugas', 'id_kategori', 'pertanyaan', 'jawaban'];
+    protected function casts(): array
+    {
+        return ['id_petugas' => 'integer', 'id_kategori' => 'integer'];
+    }
+
+    public function petugas(): BelongsTo
+    {
+        return $this->belongsTo(Petugas::class, 'id_petugas', 'id_petugas');
+    }
+
+    public function kategori(): BelongsTo
+    {
+        return $this->belongsTo(KategoriPengaduan::class, 'id_kategori', 'id_kategori');
+    }
+}
+
+
+===== FILE: app\Models\KategoriPengaduan.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+
+class KategoriPengaduan extends Model
+{
+    protected $table = 'kategori_pengaduan';
+    protected $primaryKey = 'id_kategori';
+    public $timestamps = false;
+    protected $fillable = ['nama_kategori', 'deskripsi_kategori'];
+
+    public function petugas(): HasMany
+    {
+        return $this->hasMany(Petugas::class, 'id_kategori', 'id_kategori');
+    }
+
+    public function pengaduan(): HasMany
+    {
+        return $this->hasMany(Pengaduan::class, 'id_kategori', 'id_kategori');
+    }
+
+    public function faq(): HasMany
+    {
+        return $this->hasMany(Faq::class, 'id_kategori', 'id_kategori');
+    }
+}
+
+
+===== FILE: app\Models\Mahasiswa.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Auth\Authenticatable as AuthenticatableTrait;
+use Illuminate\Contracts\Auth\Authenticatable;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Notifications\Notifiable;
+
+class Mahasiswa extends Model implements Authenticatable
+{
+    use AuthenticatableTrait, Notifiable;
+
+    protected $table = 'mahasiswa';
+    protected $primaryKey = 'id_mhs';
+    public $timestamps = false;
+    protected $fillable = [
+        'nim', 'nama_mhs', 'jenis_kelamin', 'angkatan', 'semester', 'kelas',
+        'no_hp', 'alamat', 'status_mhs', 'email', 'password', 'verifikasi_email', 'kode_otp',
+    ];
+    protected $hidden = ['password', 'kode_otp'];
+    protected function casts(): array
+    {
+        return ['angkatan' => 'integer', 'semester' => 'integer', 'verifikasi_email' => 'date'];
+    }
+
+    public function pengaduan(): HasMany
+    {
+        return $this->hasMany(Pengaduan::class, 'id_mhs', 'id_mhs');
+    }
+}
+
+
+===== FILE: app\Models\Pengaduan.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+
+class Pengaduan extends Model
+{
+    protected $table = 'pengaduan';
+    protected $primaryKey = 'id_pengaduan';
+    public $timestamps = false;
+    protected $fillable = [
+        'id_mhs',
+        'id_kategori',
+        'judul_pengaduan',
+        'isi_pengaduan',
+        'file_bukti',
+        'status_pengaduan',
+        'tanggal_pengaduan',
+    ];
+    protected function casts(): array
+    {
+        return ['id_mhs' => 'integer', 'id_kategori' => 'integer', 'tanggal_pengaduan' => 'date'];
+    }
+
+    public function mahasiswa(): BelongsTo
+    {
+        return $this->belongsTo(Mahasiswa::class, 'id_mhs', 'id_mhs');
+    }
+
+    public function kategori(): BelongsTo
+    {
+        return $this->belongsTo(KategoriPengaduan::class, 'id_kategori', 'id_kategori');
+    }
+
+    public function tanggapan(): HasMany
+    {
+        return $this->hasMany(Tanggapan::class, 'id_pengaduan', 'id_pengaduan');
+    }
+
+    public function scopeActive(Builder $query): Builder
+    {
+        return $query->whereIn('status_pengaduan', ['pending', 'diproses']);
+    }
+}
+
+
+===== FILE: app\Models\Petugas.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Auth\Authenticatable as AuthenticatableTrait;
+use Illuminate\Contracts\Auth\Authenticatable;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Notifications\Notifiable;
+
+class Petugas extends Model implements Authenticatable
+{
+    use AuthenticatableTrait, Notifiable;
+
+    protected $table = 'petugas';
+    protected $primaryKey = 'id_petugas';
+    public $timestamps = false;
+    protected $fillable = [
+        'nip', 'nama_petugas', 'jabatan', 'id_kategori', 'no_hp', 'email', 'password', 'verifikasi_email',
+    ];
+    protected $hidden = ['password'];
+    protected function casts(): array
+    {
+        return ['id_kategori' => 'integer', 'verifikasi_email' => 'date'];
+    }
+
+    public function kategori(): BelongsTo
+    {
+        return $this->belongsTo(KategoriPengaduan::class, 'id_kategori', 'id_kategori');
+    }
+
+    public function tanggapan(): HasMany
+    {
+        return $this->hasMany(Tanggapan::class, 'id_petugas', 'id_petugas');
+    }
+
+    public function faq(): HasMany
+    {
+        return $this->hasMany(Faq::class, 'id_petugas', 'id_petugas');
+    }
+}
+
+
+===== FILE: app\Models\Tanggapan.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+
+class Tanggapan extends Model
+{
+    protected $table = 'tanggapan';
+    protected $primaryKey = 'id_tanggapan';
+    public $timestamps = false;
+    protected $fillable = ['id_pengaduan', 'id_petugas', 'tanggal_tanggapan', 'tanggapan'];
+    protected function casts(): array
+    {
+        return ['id_pengaduan' => 'integer', 'id_petugas' => 'integer', 'tanggal_tanggapan' => 'date'];
+    }
+
+    public function pengaduan(): BelongsTo
+    {
+        return $this->belongsTo(Pengaduan::class, 'id_pengaduan', 'id_pengaduan');
+    }
+
+    public function petugas(): BelongsTo
+    {
+        return $this->belongsTo(Petugas::class, 'id_petugas', 'id_petugas');
+    }
+}
+
+
+===== FILE: app\Models\User.php =====
+<?php
+
+namespace App\Models;
+
+// use Illuminate\Contracts\Auth\MustVerifyEmail;
+use Database\Factories\UserFactory;
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Attributes\Hidden;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Foundation\Auth\User as Authenticatable;
+use Illuminate\Notifications\Notifiable;
+
+#[Fillable(['name', 'email', 'password'])]
+#[Hidden(['password', 'remember_token'])]
+class User extends Authenticatable
+{
+    /** @use HasFactory<UserFactory> */
+    use HasFactory, Notifiable;
+
+    /**
+     * Get the attributes that should be cast.
+     *
+     * @return array<string, string>
+     */
+    protected function casts(): array
+    {
+        return [
+            'email_verified_at' => 'datetime',
+            'password' => 'hashed',
+        ];
+    }
+}
+
+
+===== FILE: app\Policies\PengaduanPolicy.php =====
+<?php
+
+namespace App\Policies;
+
+use App\Models\Mahasiswa;
+use App\Models\Pengaduan;
+use App\Models\Petugas;
+
+class PengaduanPolicy
+{
+    public function view(Mahasiswa|Petugas $user, Pengaduan $pengaduan): bool
+    {
+        return $user instanceof Mahasiswa
+            ? $pengaduan->id_mhs === $user->id_mhs
+            : $pengaduan->id_kategori === $user->id_kategori;
+    }
+
+    public function update(Mahasiswa $user, Pengaduan $pengaduan): bool
+    {
+        return $pengaduan->id_mhs === $user->id_mhs && $pengaduan->status_pengaduan === 'pending';
+    }
+
+    public function delete(Mahasiswa $user, Pengaduan $pengaduan): bool
+    {
+        return $this->update($user, $pengaduan);
+    }
+}
+
+
+===== FILE: app\Services\AuthTokenService.php =====
+<?php
+
+namespace App\Services;
+
+use App\Models\AuthToken;
+use Illuminate\Contracts\Auth\Authenticatable;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+
+class AuthTokenService
+{
+    public function issue(Authenticatable $user, string $userType, string $purpose, int $minutes = 10): string
+    {
+        $plainToken = (string) random_int(100000, 999999);
+
+        AuthToken::query()
+            ->where('user_type', $userType)
+            ->where('user_id', $user->getAuthIdentifier())
+            ->where('purpose', $purpose)
+            ->whereNull('consumed_at')
+            ->update(['consumed_at' => now()]);
+
+        AuthToken::create([
+            'user_type' => $userType,
+            'user_id' => $user->getAuthIdentifier(),
+            'purpose' => $purpose,
+            'token_hash' => hash('sha256', $plainToken),
+            'expires_at' => now()->addMinutes($minutes),
+            'attempts' => 0,
+        ]);
+
+        return $plainToken;
+    }
+
+    public function consume(Authenticatable $user, string $userType, string $purpose, string $plainToken): bool
+    {
+        return DB::transaction(function () use ($user, $userType, $purpose, $plainToken): bool {
+            $token = AuthToken::query()
+                ->where('user_type', $userType)
+                ->where('user_id', $user->getAuthIdentifier())
+                ->where('purpose', $purpose)
+                ->whereNull('consumed_at')
+                ->latest('id')
+                ->lockForUpdate()
+                ->first();
+
+            if (!$token || $token->expires_at->isPast() || $token->attempts >= 5) {
+                return false;
+            }
+
+            $matches = hash_equals($token->token_hash, hash('sha256', trim($plainToken)));
+            $token->increment('attempts');
+
+            if (!$matches) {
+                return false;
+            }
+
+            $token->update(['consumed_at' => now()]);
+            return true;
+        });
+    }
+}
+
+
+===== FILE: app\Services\EvidenceStorageService.php =====
+<?php
+
+namespace App\Services;
+
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+use RuntimeException;
+
+class EvidenceStorageService
+{
+    private const DISK = 'local';
+    private const DIRECTORY = 'evidence';
+
+    public function store(UploadedFile $file): string
+    {
+        if (! $file->isValid()) {
+            throw new RuntimeException(
+                'Upload file gagal. Kode upload PHP: ' . $file->getError()
+            );
+        }
+
+        $temporaryPath = $file->getPathname();
+
+        if (
+            ! is_string($temporaryPath)
+            || trim($temporaryPath) === ''
+            || ! is_file($temporaryPath)
+            || ! is_readable($temporaryPath)
+        ) {
+            throw new RuntimeException(
+                'File upload tidak memiliki temporary path yang valid. ' .
+                    'Periksa upload_tmp_dir pada php.ini dan permission folder temporary PHP.'
+            );
+        }
+
+        $contents = file_get_contents($temporaryPath);
+
+        if ($contents === false) {
+            throw new RuntimeException(
+                'File upload tidak dapat dibaca dari temporary folder PHP.'
+            );
+        }
+
+        $disk = Storage::disk(self::DISK);
+        $disk->makeDirectory(self::DIRECTORY);
+
+        $extension = strtolower($file->getClientOriginalExtension());
+        $extension = $extension !== '' ? $extension : 'bin';
+        $filename = Str::random(40) . '.' . $extension;
+        $path = self::DIRECTORY . '/' . $filename;
+
+        if (! $disk->put($path, $contents)) {
+            throw new RuntimeException(
+                'File upload gagal ditulis ke storage/app/private/evidence.'
+            );
+        }
+
+        return $path;
+    }
+
+    public function delete(?string $path): void
+    {
+        $path = trim((string) $path);
+
+        if ($path === '') {
+            return;
+        }
+
+        Storage::disk(self::DISK)->delete($path);
+    }
+}
+
+
+===== FILE: app\Services\LegacyPasswordService.php =====
+<?php
+
+namespace App\Services;
+
+use Illuminate\Contracts\Auth\Authenticatable;
+use Illuminate\Support\Facades\Hash;
+
+class LegacyPasswordService
+{
+    public function verifyAndUpgrade(Authenticatable $user, string $plainPassword): bool
+    {
+        $stored = (string) $user->getAuthPassword();
+        $valid = false;
+
+        try {
+            $valid = Hash::check($plainPassword, $stored);
+        } catch (\Throwable) {
+            // Legacy SILAPMA passwords are plaintext and are not valid hash strings.
+        }
+
+        if (!$valid) {
+            $valid = hash_equals($stored, $plainPassword);
+        }
+
+        if ($valid && str_starts_with($stored, '$') && !Hash::needsRehash($stored)) {
+            return true;
+        }
+
+        if ($valid) {
+            $user->forceFill(['password' => Hash::make($plainPassword)])->save();
+        }
+
+        return $valid;
+    }
+}
+
+
+===== FILE: app\View\Components\Form-alert.php =====
+<?php
+
+namespace App\View\Components;
+
+use Closure;
+use Illuminate\Contracts\View\View;
+use Illuminate\View\Component;
+
+class Form-alert extends Component
+{
+    /**
+     * Create a new component instance.
+     */
+    public function __construct()
+    {
+        //
+    }
+
+    /**
+     * Get the view / contents that represent the component.
+     */
+    public function render(): View|Closure|string
+    {
+        return view('components.form-alert');
+    }
+}
+
+
+===== FILE: bootstrap\app.php =====
+<?php
+
+use App\Http\Middleware\EnsureGuard;
+use Illuminate\Foundation\Application;
+use Illuminate\Foundation\Configuration\Exceptions;
+use Illuminate\Foundation\Configuration\Middleware;
+
+return Application::configure(basePath: dirname(__DIR__))
+    ->withRouting(
+        web: __DIR__.'/../routes/web.php',
+        commands: __DIR__.'/../routes/console.php',
+        health: '/up',
+    )
+    ->withMiddleware(function (Middleware $middleware): void {
+        $middleware->alias([
+            'guard' => EnsureGuard::class,
+        ]);
+    })
+    ->withExceptions(function (Exceptions $exceptions): void {
+        // Production exception rendering is configured after the first integration pass.
+    })->create();
+
+
+===== FILE: config\app.php =====
+<?php
+
+return [
+
+    /*
+    |--------------------------------------------------------------------------
+    | Application Name
+    |--------------------------------------------------------------------------
+    |
+    | This value is the name of your application, which will be used when the
+    | framework needs to place the application's name in a notification or
+    | other UI elements where an application name needs to be displayed.
+    |
+    */
+
+    'name' => env('APP_NAME', 'Laravel'),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Application Environment
+    |--------------------------------------------------------------------------
+    |
+    | This value determines the "environment" your application is currently
+    | running in. This may determine how you prefer to configure various
+    | services the application utilizes. Set this in your ".env" file.
+    |
+    */
+
+    'env' => env('APP_ENV', 'production'),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Application Debug Mode
+    |--------------------------------------------------------------------------
+    |
+    | When your application is in debug mode, detailed error messages with
+    | stack traces will be shown on every error that occurs within your
+    | application. If disabled, a simple generic error page is shown.
+    |
+    */
+
+    'debug' => (bool) env('APP_DEBUG', false),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Application URL
+    |--------------------------------------------------------------------------
+    |
+    | This URL is used by the console to properly generate URLs when using
+    | the Artisan command line tool. You should set this to the root of
+    | the application so that it's available within Artisan commands.
+    |
+    */
+
+    'url' => env('APP_URL', 'http://localhost'),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Application Timezone
+    |--------------------------------------------------------------------------
+    |
+    | Here you may specify the default timezone for your application, which
+    | will be used by the PHP date and date-time functions. The timezone
+    | is set to "UTC" by default as it is suitable for most use cases.
+    |
+    */
+
+    'timezone' => 'UTC',
+
+    /*
+    |--------------------------------------------------------------------------
+    | Application Locale Configuration
+    |--------------------------------------------------------------------------
+    |
+    | The application locale determines the default locale that will be used
+    | by Laravel's translation / localization methods. This option can be
+    | set to any locale for which you plan to have translation strings.
+    |
+    */
+
+    'locale' => env('APP_LOCALE', 'en'),
+
+    'fallback_locale' => env('APP_FALLBACK_LOCALE', 'en'),
+
+    'faker_locale' => env('APP_FAKER_LOCALE', 'en_US'),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Encryption Key
+    |--------------------------------------------------------------------------
+    |
+    | This key is utilized by Laravel's encryption services and should be set
+    | to a random, 32 character string to ensure that all encrypted values
+    | are secure. You should do this prior to deploying the application.
+    |
+    */
+
+    'cipher' => 'AES-256-CBC',
+
+    'key' => env('APP_KEY'),
+
+    'previous_keys' => [
+        ...array_filter(
+            explode(',', (string) env('APP_PREVIOUS_KEYS', ''))
+        ),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Maintenance Mode Driver
+    |--------------------------------------------------------------------------
+    |
+    | These configuration options determine the driver used to determine and
+    | manage Laravel's "maintenance mode" status. The "cache" driver will
+    | allow maintenance mode to be controlled across multiple machines.
+    |
+    | Supported drivers: "file", "cache"
+    |
+    */
+
+    'maintenance' => [
+        'driver' => env('APP_MAINTENANCE_DRIVER', 'file'),
+        'store' => env('APP_MAINTENANCE_STORE', 'database'),
+    ],
+
+];
+
+
+===== FILE: config\auth.php =====
+<?php
+
+use App\Models\Mahasiswa;
+use App\Models\Petugas;
+use App\Models\User;
+
+return [
+    'defaults' => [
+        'guard' => env('AUTH_GUARD', 'web'),
+        'passwords' => env('AUTH_PASSWORD_BROKER', 'mahasiswa'),
+    ],
+
+    'guards' => [
+        'web' => ['driver' => 'session', 'provider' => 'users'],
+        // 10.080 menit = 7 hari.
+        'mahasiswa' => ['driver' => 'session', 'provider' => 'mahasiswa', 'remember' => 10080],
+        'petugas' => ['driver' => 'session', 'provider' => 'petugas'],
+    ],
+
+    'providers' => [
+        'users' => ['driver' => 'eloquent', 'model' => env('AUTH_MODEL', User::class)],
+        'mahasiswa' => ['driver' => 'eloquent', 'model' => Mahasiswa::class],
+        'petugas' => ['driver' => 'eloquent', 'model' => Petugas::class],
+    ],
+
+    'passwords' => [
+        'mahasiswa' => ['provider' => 'mahasiswa', 'table' => 'password_reset_tokens', 'expire' => 60, 'throttle' => 60],
+        'petugas' => ['provider' => 'petugas', 'table' => 'password_reset_tokens', 'expire' => 60, 'throttle' => 60],
+        'users' => ['provider' => 'users', 'table' => 'password_reset_tokens', 'expire' => 60, 'throttle' => 60],
+    ],
+
+    'password_timeout' => env('AUTH_PASSWORD_TIMEOUT', 10800),
+];
+
+
+===== FILE: config\filesystems.php =====
+<?php
+
+return [
+
+    /*
+    |--------------------------------------------------------------------------
+    | Default Filesystem Disk
+    |--------------------------------------------------------------------------
+    |
+    | Here you may specify the default filesystem disk that should be used
+    | by the framework. The "local" disk, as well as a variety of cloud
+    | based disks are available to your application for file storage.
+    |
+    */
+
+    'default' => env('FILESYSTEM_DISK', 'local'),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Filesystem Disks
+    |--------------------------------------------------------------------------
+    |
+    | Below you may configure as many filesystem disks as necessary, and you
+    | may even configure multiple disks for the same driver. Examples for
+    | most supported storage drivers are configured here for reference.
+    |
+    | Supported drivers: "local", "ftp", "sftp", "s3"
+    |
+    */
+
+    'disks' => [
+
+        'local' => [
+            'driver' => 'local',
+            'root' => storage_path('app/private'),
+            'serve' => true,
+            'throw' => false,
+            'report' => false,
+        ],
+
+        'public' => [
+            'driver' => 'local',
+            'root' => storage_path('app/public'),
+            'url' => rtrim(env('APP_URL', 'http://localhost'), '/').'/storage',
+            'visibility' => 'public',
+            'throw' => false,
+            'report' => false,
+        ],
+
+        's3' => [
+            'driver' => 's3',
+            'key' => env('AWS_ACCESS_KEY_ID'),
+            'secret' => env('AWS_SECRET_ACCESS_KEY'),
+            'region' => env('AWS_DEFAULT_REGION'),
+            'bucket' => env('AWS_BUCKET'),
+            'url' => env('AWS_URL'),
+            'endpoint' => env('AWS_ENDPOINT'),
+            'use_path_style_endpoint' => env('AWS_USE_PATH_STYLE_ENDPOINT', false),
+            'throw' => false,
+            'report' => false,
+        ],
+
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Symbolic Links
+    |--------------------------------------------------------------------------
+    |
+    | Here you may configure the symbolic links that will be created when the
+    | `storage:link` Artisan command is executed. The array keys should be
+    | the locations of the links and the values should be their targets.
+    |
+    */
+
+    'links' => [
+        public_path('storage') => storage_path('app/public'),
+    ],
+
+];
+
+
+===== FILE: database\migrations\2026_11_09_000001_create_silapma_tables.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('kategori_pengaduan', function (Blueprint $table): void {
+            $table->increments('id_kategori');
+            $table->string('nama_kategori', 50);
+            $table->text('deskripsi_kategori');
+        });
+
+        Schema::create('mahasiswa', function (Blueprint $table): void {
+            $table->increments('id_mhs');
+            $table->string('nim', 10);
+            $table->string('nama_mhs', 100);
+            $table->enum('jenis_kelamin', ['L', 'P']);
+            $table->year('angkatan');
+            $table->unsignedTinyInteger('semester');
+            $table->string('kelas', 10);
+            $table->string('no_hp', 15);
+            $table->string('alamat', 100);
+            $table->enum('status_mhs', ['aktif', 'cuti', 'lulus', 'do']);
+            $table->string('email', 100);
+            $table->string('password', 255);
+            $table->date('verifikasi_email');
+            $table->string('kode_otp', 6)->nullable();
+
+            $table->unique('nim', 'uq_mahasiswa_nim');
+            $table->unique('email', 'uq_mahasiswa_email');
+        });
+
+        Schema::create('petugas', function (Blueprint $table): void {
+            $table->increments('id_petugas');
+            $table->string('nip', 18);
+            $table->string('nama_petugas', 100);
+            $table->string('jabatan', 50);
+            $table->unsignedInteger('id_kategori');
+            $table->string('no_hp', 15);
+            $table->string('email', 100);
+            $table->string('password', 255);
+            $table->date('verifikasi_email');
+
+            $table->unique('nip', 'uq_petugas_nip');
+            $table->unique('email', 'uq_petugas_email');
+            $table->index('id_kategori', 'fk_petugas_kategori');
+            $table->foreign('id_kategori', 'fk_petugas_kategori_fk')
+                ->references('id_kategori')->on('kategori_pengaduan')
+                ->cascadeOnUpdate();
+        });
+
+        Schema::create('pengaduan', function (Blueprint $table): void {
+            $table->increments('id_pengaduan');
+            $table->unsignedInteger('id_mhs');
+            $table->unsignedInteger('id_kategori');
+            $table->string('judul_pengaduan', 150);
+            $table->text('isi_pengaduan');
+            $table->string('file_bukti', 100);
+            $table->enum('status_pengaduan', ['pending', 'diproses', 'selesai', 'tidak_valid']);
+            $table->date('tanggal_pengaduan');
+
+            $table->index('id_mhs', 'fk_pengaduan_mahasiswa');
+            $table->index('id_kategori', 'fk_pengaduan_kategori');
+            $table->foreign('id_mhs', 'fk_pengaduan_mahasiswa_fk')
+                ->references('id_mhs')->on('mahasiswa')->cascadeOnUpdate();
+            $table->foreign('id_kategori', 'fk_pengaduan_kategori_fk')
+                ->references('id_kategori')->on('kategori_pengaduan')->cascadeOnUpdate();
+        });
+
+        Schema::create('tanggapan', function (Blueprint $table): void {
+            $table->increments('id_tanggapan');
+            $table->unsignedInteger('id_pengaduan');
+            $table->unsignedInteger('id_petugas');
+            $table->date('tanggal_tanggapan');
+            $table->text('tanggapan');
+
+            $table->index('id_pengaduan', 'fk_tanggapan_pengaduan');
+            $table->index('id_petugas', 'fk_tanggapan_petugas');
+            $table->foreign('id_pengaduan', 'fk_tanggapan_pengaduan_fk')
+                ->references('id_pengaduan')->on('pengaduan')->cascadeOnUpdate();
+            $table->foreign('id_petugas', 'fk_tanggapan_petugas_fk')
+                ->references('id_petugas')->on('petugas')->cascadeOnUpdate();
+        });
+
+        Schema::create('faq', function (Blueprint $table): void {
+            $table->increments('id_faq');
+            $table->unsignedInteger('id_petugas');
+            $table->unsignedInteger('id_kategori');
+            $table->string('pertanyaan', 255);
+            $table->text('jawaban');
+
+            $table->index('id_petugas', 'fk_faq_petugas');
+            $table->index('id_kategori', 'fk_faq_kategori');
+            $table->foreign('id_petugas', 'fk_faq_petugas_fk')
+                ->references('id_petugas')->on('petugas')->cascadeOnUpdate();
+            $table->foreign('id_kategori', 'fk_faq_kategori_fk')
+                ->references('id_kategori')->on('kategori_pengaduan')->cascadeOnUpdate();
+        });
+
+        Schema::create('auth_tokens', function (Blueprint $table): void {
+            $table->id();
+            $table->enum('user_type', ['mahasiswa', 'petugas']);
+            $table->unsignedBigInteger('user_id');
+            $table->enum('purpose', ['registration', 'password_reset']);
+            $table->char('token_hash', 64)->unique();
+            $table->dateTime('expires_at');
+            $table->dateTime('consumed_at')->nullable();
+            $table->unsignedTinyInteger('attempts')->default(0);
+            $table->dateTime('created_at')->useCurrent();
+            $table->index(['user_type', 'user_id', 'purpose'], 'auth_tokens_user_purpose_index');
+            $table->index('expires_at', 'auth_tokens_expires_at_index');
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('auth_tokens');
+        Schema::dropIfExists('faq');
+        Schema::dropIfExists('tanggapan');
+        Schema::dropIfExists('pengaduan');
+        Schema::dropIfExists('petugas');
+        Schema::dropIfExists('mahasiswa');
+        Schema::dropIfExists('kategori_pengaduan');
+    }
+};
+
+
+===== FILE: database\migrations\2026_11_09_000002_create_audit_logs_table.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('audit_logs', function (Blueprint $table): void {
+            $table->id();
+            $table->string('actor_type', 30);
+            $table->unsignedBigInteger('actor_id');
+            $table->string('action', 80);
+            $table->string('auditable_type', 80);
+            $table->unsignedBigInteger('auditable_id');
+            $table->json('metadata')->nullable();
+            $table->timestamp('created_at')->useCurrent();
+            $table->index(['actor_type', 'actor_id'], 'audit_logs_actor_index');
+            $table->index(['auditable_type', 'auditable_id'], 'audit_logs_auditable_index');
+            $table->index('action', 'audit_logs_action_index');
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('audit_logs');
+    }
+};
+
+
+===== FILE: database\migrations\2026_11_16_180536_add_remember_token.php =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('mahasiswa', function (Blueprint $table): void {
+            $table->rememberToken();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('mahasiswa', function (Blueprint $table): void {
+            $table->dropRememberToken();
+        });
+    }
+};
+
+
+===== FILE: database\seeders\DatabaseSeeder.php =====
+<?php
+
+namespace Database\Seeders;
+
+use Illuminate\Database\Seeder;
+
+class DatabaseSeeder extends Seeder
+{
+    public function run(): void
+    {
+        $this->call(SilapmaSeeder::class);
+    }
+}
+
+
+===== FILE: database\seeders\SilapmaSeeder.php =====
+<?php
+
+namespace Database\Seeders;
+
+use Illuminate\Database\Seeder;
+use Illuminate\Support\Facades\DB;
+
+class SilapmaSeeder extends Seeder
+{
+    public function run(): void
+    {
+        DB::transaction(function (): void {
+            foreach (['faq', 'tanggapan', 'pengaduan', 'petugas', 'mahasiswa', 'kategori_pengaduan'] as $table) {
+                DB::table($table)->delete();
+            }
+
+            $sql = file_get_contents(database_path('seeders/sql/silapma_seed.sql'));
+            if ($sql === false) {
+                throw new \RuntimeException('Fixture SQL SILAPMA tidak ditemukan.');
+            }
+
+            DB::unprepared($sql);
+        });
+    }
+}
+
+
+===== FILE: routes\web.php =====
+<?php
+
+use App\Http\Controllers\DashboardController;
+use App\Http\Controllers\MahasiswaAuthController;
+use App\Http\Controllers\MahasiswaController;
+use App\Http\Controllers\PasswordResetController;
+use App\Http\Controllers\PetugasAuthController;
+use App\Http\Controllers\PetugasController;
+use Illuminate\Support\Facades\Route;
+
+Route::get('/', function () {
+    if (auth('mahasiswa')->check()) {
+        return redirect()->route('mahasiswa.dashboard');
+    }
+    if (auth('petugas')->check()) {
+        return redirect()->route('petugas.dashboard');
+    }
+    return redirect()->route('mahasiswa.login');
+})->name('home');
+
+Route::prefix('mahasiswa')->name('mahasiswa.')->group(function (): void {
+    Route::middleware('guest:mahasiswa')->group(function (): void {
+        Route::get('/login', [MahasiswaAuthController::class, 'showLogin'])->name('login');
+        Route::post('/login', [MahasiswaAuthController::class, 'login'])->name('login.store');
+        Route::get('/register', [MahasiswaAuthController::class, 'showRegister'])->name('register');
+        Route::post('/register', [MahasiswaAuthController::class, 'register'])->name('register.store');
+        Route::get('/verify', [MahasiswaAuthController::class, 'showVerify'])->name('verify.show');
+        Route::post('/verify', [MahasiswaAuthController::class, 'verify'])->name('verify');
+        Route::get('/forgot-password', [PasswordResetController::class, 'showRequest'])->name('password.request');
+        Route::post('/forgot-password', [PasswordResetController::class, 'sendOtp'])->name('password.email');
+        // Route::get('/reset-password', [PasswordResetController::class, 'showVerify'])->name('password.reset.verify.show');
+        // Route::post('/reset-password', [PasswordResetController::class, 'reset'])->name('password.update');
+
+        Route::get('/reset-password', [PasswordResetController::class, 'showVerify'])
+            ->name('password.reset.verify.show');
+
+        Route::post('/reset-password/verify-otp', [PasswordResetController::class, 'verifyOtp'])
+            ->name('password.otp.verify');
+
+        Route::get('/reset-password/new', [PasswordResetController::class, 'showNewPassword'])
+            ->name('password.reset.new.show');
+
+        Route::post('/reset-password/new', [PasswordResetController::class, 'resetPassword'])
+            ->name('password.update');
+    });
+    Route::post('/logout', [MahasiswaAuthController::class, 'logout'])->middleware('guard:mahasiswa')->name('logout');
+    Route::middleware('guard:mahasiswa')->group(function (): void {
+        Route::get('/dashboard', [MahasiswaController::class, 'dashboard'])->name('dashboard');
+        Route::post('/pengaduan', [MahasiswaController::class, 'store'])->name('pengaduan.store');
+        Route::get('/pengaduan/{pengaduan}', [MahasiswaController::class, 'show'])->name('pengaduan.show');
+        Route::get('/pengaduan/{pengaduan}/edit', [MahasiswaController::class, 'edit'])->name('pengaduan.edit');
+        Route::put('/pengaduan/{pengaduan}', [MahasiswaController::class, 'update'])->name('pengaduan.update');
+        Route::delete('/pengaduan/{pengaduan}', [MahasiswaController::class, 'destroy'])->name('pengaduan.destroy');
+        Route::get('/pengaduan/{pengaduan}/evidence', [MahasiswaController::class, 'downloadEvidence'])->name('pengaduan.evidence');
+        Route::get('/pengaduan/{pengaduan}/evidence/preview', [MahasiswaController::class, 'previewEvidence'])
+            ->name('pengaduan.evidence.preview');
+
+
+        Route::patch('/profil', [MahasiswaController::class, 'updateProfile'])->name('profile.update');
+        Route::patch('/password', [MahasiswaController::class, 'changePassword'])->name('password.change');
+    });
+});
+
+Route::prefix('petugas')->name('petugas.')->group(function (): void {
+    Route::middleware('guest:petugas')->group(function (): void {
+        Route::get('/login', [PetugasAuthController::class, 'showLogin'])->name('login');
+        Route::post('/login', [PetugasAuthController::class, 'login'])->name('login.store');
+        Route::get('/register', [PetugasAuthController::class, 'showRegister'])->name('register');
+        Route::post('/register', [PetugasAuthController::class, 'register'])->name('register.store');
+    });
+    Route::post('/logout', [PetugasAuthController::class, 'logout'])->middleware('guard:petugas')->name('logout');
+    Route::middleware('guard:petugas')->group(function (): void {
+        Route::get('/dashboard', [PetugasController::class, 'dashboard'])->name('dashboard');
+        Route::get('/pengaduan/{pengaduan}', [PetugasController::class, 'show'])->name('pengaduan.show');
+        Route::patch('/pengaduan/{pengaduan}/process', [PetugasController::class, 'markProcessed'])->name('pengaduan.process');
+        Route::post('/pengaduan/{pengaduan}/resolve', [PetugasController::class, 'resolve'])->name('pengaduan.resolve');
+        Route::post('/pengaduan/{pengaduan}/invalidate', [PetugasController::class, 'invalidate'])->name('pengaduan.invalidate');
+        Route::post('/faq', [PetugasController::class, 'storeFaq'])->name('faq.store');
+        Route::put('/faq/{faq}', [PetugasController::class, 'updateFaq'])->name('faq.update');
+        Route::delete('/faq/{faq}', [PetugasController::class, 'destroyFaq'])->name('faq.destroy');
+        Route::post('/staff', [PetugasController::class, 'storeStaff'])->name('staff.store');
+        Route::put('/staff/{petugas}', [PetugasController::class, 'updateStaff'])->name('staff.update');
+        Route::delete('/staff/{petugas}', [PetugasController::class, 'destroyStaff'])->name('staff.destroy');
+    });
+});
+
+
+===== FILE: tests\Feature\ExampleTest.php =====
+<?php
+
+namespace Tests\Feature;
+
+use Tests\TestCase;
+
+class ExampleTest extends TestCase
+{
+    public function test_anonymous_users_are_redirected_to_the_mahasiswa_login(): void
+    {
+        $response = $this->get('/');
+
+        $response->assertRedirectToRoute('mahasiswa.login');
+    }
+
+    public function test_mahasiswa_login_page_is_rendered(): void
+    {
+        $response = $this->get('/mahasiswa/login');
+
+        $response->assertOk()->assertSee('Login Mahasiswa');
+    }
+
+    public function test_petugas_login_page_is_rendered(): void
+    {
+        $response = $this->get('/petugas/login');
+
+        $response->assertOk()->assertSee('Login Petugas');
+    }
+}
+
+
+===== FILE: tests\Feature\FoundationAuthTest.php =====
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\KategoriPengaduan;
+use App\Models\Mahasiswa;
+use App\Models\Petugas;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Hash;
+use Tests\TestCase;
+
+class FoundationAuthTest extends TestCase
+{
+    use RefreshDatabase;
+
+    public function test_mahasiswa_can_login_with_legacy_password_and_password_is_upgraded(): void
+    {
+        $student = Mahasiswa::create([
+            'nim' => '1234567890', 'nama_mhs' => 'Test Mahasiswa', 'jenis_kelamin' => 'L',
+            'angkatan' => 2025, 'semester' => 2, 'kelas' => 'SI-1', 'no_hp' => '081234567890',
+            'alamat' => 'Medan', 'status_mhs' => 'aktif', 'email' => 'student@test.local',
+            'password' => 'legacy-pass', 'verifikasi_email' => now()->toDateString(), 'kode_otp' => null,
+        ]);
+
+        $response = $this->post(route('mahasiswa.login.store'), [
+            'nim' => $student->nim, 'password' => 'legacy-pass',
+        ]);
+
+        $response->assertRedirectToRoute('mahasiswa.dashboard');
+        $this->assertAuthenticatedAs($student, 'mahasiswa');
+        $this->assertTrue(Hash::check('legacy-pass', $student->fresh()->password));
+    }
+
+    public function test_petugas_can_login_with_hashed_password(): void
+    {
+        $category = KategoriPengaduan::create(['nama_kategori' => 'Akademik', 'deskripsi_kategori' => 'Test']);
+        $officer = Petugas::create([
+            'nip' => '198501012010011000', 'nama_petugas' => 'Test Petugas', 'jabatan' => 'Petugas',
+            'id_kategori' => $category->id_kategori, 'no_hp' => '081234567890',
+            'email' => 'officer@test.local', 'password' => Hash::make('secret-pass'),
+            'verifikasi_email' => now()->toDateString(),
+        ]);
+
+        $response = $this->post(route('petugas.login.store'), [
+            'nip' => $officer->nip, 'password' => 'secret-pass',
+        ]);
+
+        $response->assertRedirectToRoute('petugas.dashboard');
+        $this->assertAuthenticatedAs($officer, 'petugas');
+    }
+}
+
+
+===== FILE: tests\Feature\MahasiswaPengaduanTest.php =====
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\KategoriPengaduan;
+use App\Models\Mahasiswa;
+use App\Models\Pengaduan;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Storage;
+use Tests\TestCase;
+
+class MahasiswaPengaduanTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private function student(string $nim): Mahasiswa
+    {
+        return Mahasiswa::create([
+            'nim' => $nim, 'nama_mhs' => 'Mahasiswa '.$nim, 'jenis_kelamin' => 'L',
+            'angkatan' => 2025, 'semester' => 2, 'kelas' => 'SI-1', 'no_hp' => '081234567890',
+            'alamat' => 'Medan', 'status_mhs' => 'aktif', 'email' => $nim.'@test.local',
+            'password' => Hash::make('secret-pass'), 'verifikasi_email' => now()->toDateString(), 'kode_otp' => null,
+        ]);
+    }
+
+    public function test_student_can_create_complaint_with_private_evidence(): void
+    {
+        Storage::fake('local');
+        $student = $this->student('1111111111');
+        $category = KategoriPengaduan::create(['nama_kategori' => 'Akademik', 'deskripsi_kategori' => 'Test']);
+        $file = UploadedFile::fake()->create('bukti.pdf', 100, 'application/pdf');
+
+        $response = $this->actingAs($student, 'mahasiswa')->post(route('mahasiswa.pengaduan.store'), [
+            'judul_pengaduan' => 'Nilai belum tersedia', 'id_kategori' => $category->id_kategori,
+            'isi_pengaduan' => 'Nilai mata kuliah belum tampil di portal akademik.', 'file_bukti' => $file,
+        ]);
+
+        $response->assertRedirectToRoute('mahasiswa.dashboard');
+        $complaint = Pengaduan::firstOrFail();
+        $this->assertSame($student->id_mhs, $complaint->id_mhs);
+        $this->assertSame('pending', $complaint->status_pengaduan);
+        Storage::disk('local')->assertExists($complaint->file_bukti);
+    }
+
+    public function test_student_cannot_access_another_students_complaint(): void
+    {
+        $owner = $this->student('2222222222');
+        $other = $this->student('3333333333');
+        $category = KategoriPengaduan::create(['nama_kategori' => 'Akademik', 'deskripsi_kategori' => 'Test']);
+        $complaint = Pengaduan::create([
+            'id_mhs' => $owner->id_mhs, 'id_kategori' => $category->id_kategori, 'judul_pengaduan' => 'Private',
+            'isi_pengaduan' => 'Isi privat yang tidak boleh dibaca mahasiswa lain.', 'file_bukti' => '',
+            'status_pengaduan' => 'pending', 'tanggal_pengaduan' => now()->toDateString(),
+        ]);
+
+        $this->actingAs($other, 'mahasiswa')->get(route('mahasiswa.pengaduan.show', $complaint))->assertForbidden();
+    }
+
+    public function test_student_is_limited_to_three_active_complaints(): void
+    {
+        $student = $this->student('4444444444');
+        $category = KategoriPengaduan::create(['nama_kategori' => 'Akademik', 'deskripsi_kategori' => 'Test']);
+        for ($i = 1; $i <= 3; $i++) {
+            Pengaduan::create([
+                'id_mhs' => $student->id_mhs, 'id_kategori' => $category->id_kategori, 'judul_pengaduan' => 'Aduan '.$i,
+                'isi_pengaduan' => 'Isi pengaduan aktif yang cukup panjang untuk validasi.', 'file_bukti' => '',
+                'status_pengaduan' => 'pending', 'tanggal_pengaduan' => now()->toDateString(),
+            ]);
+        }
+
+        $response = $this->actingAs($student, 'mahasiswa')->post(route('mahasiswa.pengaduan.store'), [
+            'judul_pengaduan' => 'Aduan keempat', 'id_kategori' => $category->id_kategori,
+            'isi_pengaduan' => 'Isi pengaduan keempat yang seharusnya ditolak.',
+        ]);
+
+        $response->assertStatus(422);
+        $this->assertCount(3, Pengaduan::all());
+    }
+}
+
+
+===== FILE: tests\Feature\PetugasWorkflowTest.php =====
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Faq;
+use App\Models\KategoriPengaduan;
+use App\Models\Mahasiswa;
+use App\Models\Pengaduan;
+use App\Models\Petugas;
+use App\Models\Tanggapan;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Hash;
+use Tests\TestCase;
+
+class PetugasWorkflowTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private function category(string $name): KategoriPengaduan
+    {
+        return KategoriPengaduan::create(['nama_kategori' => $name, 'deskripsi_kategori' => 'Test category']);
+    }
+
+    private function officer(KategoriPengaduan $category, string $suffix): Petugas
+    {
+        return Petugas::create([
+            'nip' => '19850101201001'.$suffix, 'nama_petugas' => 'Petugas '.$suffix, 'jabatan' => 'Petugas',
+            'id_kategori' => $category->id_kategori, 'no_hp' => '081234567890', 'email' => 'officer'.$suffix.'@test.local',
+            'password' => Hash::make('secret-pass'), 'verifikasi_email' => now()->toDateString(),
+        ]);
+    }
+
+    private function complaint(Mahasiswa $student, KategoriPengaduan $category, string $title = 'Aduan'): Pengaduan
+    {
+        return Pengaduan::create([
+            'id_mhs' => $student->id_mhs, 'id_kategori' => $category->id_kategori, 'judul_pengaduan' => $title,
+            'isi_pengaduan' => 'Isi pengaduan yang cukup panjang untuk pengujian workflow petugas.', 'file_bukti' => '',
+            'status_pengaduan' => 'pending', 'tanggal_pengaduan' => now()->toDateString(),
+        ]);
+    }
+
+    private function student(string $nim, string $email): Mahasiswa
+    {
+        return Mahasiswa::create([
+            'nim' => $nim, 'nama_mhs' => 'Mahasiswa '.$nim, 'jenis_kelamin' => 'L', 'angkatan' => 2025,
+            'semester' => 2, 'kelas' => 'SI-1', 'no_hp' => '081234567890', 'alamat' => 'Medan',
+            'status_mhs' => 'aktif', 'email' => $email, 'password' => Hash::make('secret-pass'),
+            'verifikasi_email' => now()->toDateString(), 'kode_otp' => null,
+        ]);
+    }
+
+    public function test_officer_can_process_and_resolve_complaint_with_response(): void
+    {
+        $category = $this->category('Akademik');
+        $officer = $this->officer($category, '01');
+        $student = $this->student('5555555555', 'workflow@test.local');
+        $complaint = $this->complaint($student, $category);
+
+        $this->actingAs($officer, 'petugas')->patch(route('petugas.pengaduan.process', $complaint))->assertRedirect();
+        $this->assertSame('diproses', $complaint->fresh()->status_pengaduan);
+
+        $this->actingAs($officer, 'petugas')->post(route('petugas.pengaduan.resolve', $complaint), ['tanggapan' => 'Pengaduan sudah kami tindak lanjuti.'])->assertRedirect();
+        $this->assertSame('selesai', $complaint->fresh()->status_pengaduan);
+        $this->assertDatabaseHas('tanggapan', ['id_pengaduan' => $complaint->id_pengaduan, 'id_petugas' => $officer->id_petugas]);
+    }
+
+    public function test_officer_cannot_access_another_category(): void
+    {
+        $categoryA = $this->category('Akademik');
+        $categoryB = $this->category('Keuangan');
+        $officer = $this->officer($categoryA, '02');
+        $student = $this->student('6666666666', 'other@test.local');
+        $complaint = $this->complaint($student, $categoryB, 'Aduan rahasia');
+
+        $this->actingAs($officer, 'petugas')->get(route('petugas.pengaduan.show', $complaint))->assertForbidden();
+        $this->actingAs($officer, 'petugas')->patch(route('petugas.pengaduan.process', $complaint))->assertForbidden();
+    }
+
+    public function test_faq_is_scoped_to_creator_and_category(): void
+    {
+        $category = $this->category('Sarana');
+        $otherCategory = $this->category('Administrasi');
+        $officer = $this->officer($category, '03');
+        $otherOfficer = $this->officer($otherCategory, '04');
+        $faq = Faq::create(['id_petugas' => $otherOfficer->id_petugas, 'id_kategori' => $otherCategory->id_kategori, 'pertanyaan' => 'Rahasia?', 'jawaban' => 'Tidak']);
+
+        $this->actingAs($officer, 'petugas')->put(route('petugas.faq.update', $faq), ['pertanyaan' => 'Diubah', 'jawaban' => 'Tidak boleh'])->assertForbidden();
+        $this->actingAs($officer, 'petugas')->post(route('petugas.faq.store'), ['pertanyaan' => 'Pertanyaan baru', 'jawaban' => 'Jawaban baru'])->assertRedirect();
+        $this->assertDatabaseHas('faq', ['id_petugas' => $officer->id_petugas, 'id_kategori' => $category->id_kategori]);
+    }
+
+    public function test_officer_cannot_delete_own_account(): void
+    {
+        $category = $this->category('Administrasi');
+        $officer = $this->officer($category, '05');
+        $this->actingAs($officer, 'petugas')->delete(route('petugas.staff.destroy', $officer))->assertStatus(422);
+        $this->assertDatabaseHas('petugas', ['id_petugas' => $officer->id_petugas]);
+    }
+
+    public function test_officer_dashboard_renders_its_category_context(): void
+    {
+        $category = $this->category('Sarana');
+        $officer = $this->officer($category, '06');
+
+        $this->actingAs($officer, 'petugas')->get(route('petugas.dashboard'))
+            ->assertOk()
+            ->assertSee('Sarana')
+            ->assertSee('Dashboard Petugas');
+    }
+
+    public function test_status_change_writes_audit_log_and_dashboard_filter_is_server_side(): void
+    {
+        $category = $this->category('Akademik');
+        $officer = $this->officer($category, '07');
+        $student = $this->student('7777777777', 'filter@test.local');
+        $first = $this->complaint($student, $category, 'Nilai belum muncul');
+        $this->complaint($student, $category, 'Jadwal kuliah keliru');
+
+        $this->actingAs($officer, 'petugas')->patch(route('petugas.pengaduan.process', $first));
+        $this->assertDatabaseHas('audit_logs', ['action' => 'complaint.processed', 'auditable_id' => $first->id_pengaduan]);
+
+        $this->actingAs($officer, 'petugas')->get(route('petugas.dashboard', ['page' => 'pengaduan', 'q' => 'Nilai belum']))
+            ->assertOk()->assertSee('Nilai belum muncul')->assertDontSee('Jadwal kuliah keliru');
+    }
+
+    public function test_officer_can_update_owned_faq_and_staff_record(): void
+    {
+        $category = $this->category('Sarana');
+        $officer = $this->officer($category, '08');
+        $faq = Faq::create(['id_petugas' => $officer->id_petugas, 'id_kategori' => $category->id_kategori, 'pertanyaan' => 'Lama?', 'jawaban' => 'Singkat']);
+        $staff = $this->officer($category, '09');
+
+        $this->actingAs($officer, 'petugas')->put(route('petugas.faq.update', $faq), ['pertanyaan' => 'Berapa lama?', 'jawaban' => 'Sesuai antrean.'])->assertRedirect();
+        $this->actingAs($officer, 'petugas')->put(route('petugas.staff.update', $staff), [
+            'nip' => $staff->nip, 'nama_petugas' => 'Petugas Diperbarui', 'jabatan' => 'Koordinator',
+            'no_hp' => $staff->no_hp, 'email' => $staff->email, 'password' => '',
+        ])->assertRedirect();
+
+        $this->assertDatabaseHas('faq', ['id_faq' => $faq->id_faq, 'pertanyaan' => 'Berapa lama?']);
+        $this->assertDatabaseHas('petugas', ['id_petugas' => $staff->id_petugas, 'nama_petugas' => 'Petugas Diperbarui']);
+        $this->assertDatabaseHas('audit_logs', ['action' => 'faq.updated', 'auditable_id' => $faq->id_faq]);
+        $this->assertDatabaseHas('audit_logs', ['action' => 'staff.updated', 'auditable_id' => $staff->id_petugas]);
+    }
+}
+
+
