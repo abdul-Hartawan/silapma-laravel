@@ -264,7 +264,9 @@ class MahasiswaAuthController extends Controller
         $isRegistration = $purpose === 'registration';
         $recipientEmail = $user->email;
         $recipientName = $user->nama_mhs;
-        $subject = $isRegistration ? 'Verifikasi Akun SILAPMA' : 'Reset Password SILAPMA';
+        $subject = $isRegistration
+            ? 'Kode Verifikasi Pendaftaran SILAPMA'
+            : 'Kode Pemulihan Akun SILAPMA';
         $heading = $isRegistration ? 'Verifikasi akun mahasiswa' : 'Verifikasi reset password';
         $intro = $isRegistration
             ? 'Gunakan kode OTP berikut untuk menyelesaikan verifikasi akun SILAPMA Anda.'
@@ -272,16 +274,20 @@ class MahasiswaAuthController extends Controller
 
         defer(function () use ($recipientEmail, $recipientName, $subject, $heading, $intro, $otp): void {
             try {
-                Mail::send('emails.otp', [
-                    'subject' => $subject,
-                    'heading' => $heading,
-                    'recipientName' => $recipientName,
-                    'intro' => $intro,
-                    'otp' => $otp,
-                    'expiresIn' => 10,
-                ], function ($message) use ($recipientEmail, $subject): void {
-                    $message->to($recipientEmail)->subject($subject);
-                });
+                Mail::send(
+                    ['html' => 'emails.otp', 'text' => 'emails.otp-text'],
+                    [
+                        'subject' => $subject,
+                        'heading' => $heading,
+                        'recipientName' => $recipientName,
+                        'intro' => $intro,
+                        'otp' => $otp,
+                        'expiresIn' => 10,
+                    ],
+                    function ($message) use ($recipientEmail, $subject): void {
+                        $message->to($recipientEmail)->subject($subject);
+                    }
+                );
             } catch (\Throwable $e) {
                 Log::error('Gagal mengirim email OTP registrasi', [
                     'email' => $recipientEmail,
