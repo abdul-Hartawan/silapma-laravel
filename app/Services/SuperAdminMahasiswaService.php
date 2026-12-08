@@ -157,6 +157,13 @@ class SuperAdminMahasiswaService
       $payload['is_active'] = array_key_exists('is_active', $data) ? (bool) $data['is_active'] : true;
     }
 
+    // --- TAMBAHAN LANGKAH 2: Pengaman kolom kode_otp untuk MySQL Railway ---
+    $otpCol = collect(DB::select("SHOW COLUMNS FROM `mahasiswa` LIKE 'kode_otp'"))->first();
+    if ($otpCol && strtoupper((string) ($otpCol->Null ?? 'YES')) === 'NO' && $otpCol->Default === null) {
+      $payload['kode_otp'] = '';
+    }
+    // --- AKHIR TAMBAHAN ---
+
     $id = (int) DB::table('mahasiswa')->insertGetId($payload, 'id_mhs');
 
     $this->audit->record($actor, 'mahasiswa.create', 'mahasiswa', $id, [
@@ -392,10 +399,14 @@ class SuperAdminMahasiswaService
       return 1;
     }
 
-    $type = strtolower((string) ($col->Type ?? ''));
+    $type = strtolower(trim((string) ($col->Type ?? '')));
+
+    if ($type === 'date') {
+      return now()->toDateString();
+    }
 
     if (str_contains($type, 'timestamp') || str_contains($type, 'datetime')) {
-      return now();
+      return now()->toDateTimeString();
     }
 
     if (str_contains($type, 'enum(')) {
