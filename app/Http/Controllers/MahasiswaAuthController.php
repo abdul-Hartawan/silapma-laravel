@@ -108,9 +108,10 @@ class MahasiswaAuthController extends Controller
 
             return back()
                 ->withInput($request->only('nim', 'remember'))
-                ->withErrors([
-                    'nim' => 'Akun Anda belum diverifikasi. Silakan masukkan kode OTP yang telah dikirim ke email Anda saat registrasi terlebih dahulu.',
-                ]);
+                ->with(
+                    'unverified_registration',
+                    'Akun Anda belum diverifikasi. Silakan masukkan kode OTP yang telah dikirim ke email Anda saat registrasi terlebih dahulu.'
+                );
         }
 
         // Durasi cookie remember diatur menjadi 10.080 menit pada config/auth.php.

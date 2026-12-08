@@ -99,6 +99,32 @@
                     @csrf
 
                     @include('components.form-alert')
+                    @if (session('unverified_registration'))
+                        <div
+                            role="alert"
+                            class="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3.5 text-sm text-amber-900"
+                        >
+                            <div class="flex items-start gap-2.5">
+                                <svg class="mt-0.5 h-4 w-4 shrink-0 text-amber-600" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126ZM12 15.75h.007v.008H12v-.008Z" />
+                                </svg>
+                                <div class="min-w-0 flex-1 space-y-2.5">
+                                    <p class="leading-relaxed">
+                                        {{ session('unverified_registration') }}
+                                    </p>
+                                    <a
+                                        href="{{ route('mahasiswa.verify.show') }}"
+                                        class="inline-flex items-center gap-1.5 rounded-lg bg-[#1a6b3c] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#0f3d23]"
+                                    >
+                                        <span>Verifikasi OTP Sekarang</span>
+                                        <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
+                                            <path stroke-linecap="round" stroke-linejoin="round" d="M13.5 4.5 21 12m0 0-7.5 7.5M21 12H3" />
+                                        </svg>
+                                    </a>
+                                </div>
+                            </div>
+                        </div>
+                    @endif
 
                     {{-- Input NIM --}}
                     <div>
