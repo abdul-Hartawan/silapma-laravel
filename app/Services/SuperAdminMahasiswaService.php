@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\SuperAdmin;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Schema;
@@ -135,8 +136,10 @@ class SuperAdminMahasiswaService
     $email = mb_strtolower(trim((string) $data['email']));
     $nama = trim((string) $data['nama_mhs']);
     $statusMhs = $this->normalizeAcademicStatus((string) ($data['status_mhs'] ?? 'aktif'));
+    $hasSoftDelete = Schema::hasColumn('mahasiswa', 'deleted_at');
 
-    $this->assertMahasiswaUnique($nim, $email, null);
+    // Cek keunikan hanya pada akun aktif (abaikan yang ada di Arsip Terhapus)
+    $this->assertMahasiswaUnique($nim, $email, null, $hasSoftDelete);
 
     $payload = [
       'nim' => $nim,
@@ -157,17 +160,68 @@ class SuperAdminMahasiswaService
       $payload['is_active'] = array_key_exists('is_active', $data) ? (bool) $data['is_active'] : true;
     }
 
-    // --- TAMBAHAN LANGKAH 2: Pengaman kolom kode_otp untuk MySQL Railway ---
+    // Pengaman kolom kode_otp untuk MySQL Railway (strict mode)
     $otpCol = collect(DB::select("SHOW COLUMNS FROM `mahasiswa` LIKE 'kode_otp'"))->first();
     if ($otpCol && strtoupper((string) ($otpCol->Null ?? 'YES')) === 'NO' && $otpCol->Default === null) {
       $payload['kode_otp'] = '';
     }
-    // --- AKHIR TAMBAHAN ---
 
-    $id = (int) DB::table('mahasiswa')->insertGetId($payload, 'id_mhs');
+    $purgedNotes = [];
+    $reusedId = null;
+
+    $id = DB::transaction(function () use ($nim, $email, $payload, $hasSoftDelete, &$purgedNotes, &$reusedId): int {
+      if ($hasSoftDelete) {
+        $trashedMatches = DB::table('mahasiswa')
+          ->whereNotNull('deleted_at')
+          ->where(function ($q) use ($nim, $email): void {
+            $q->where('nim', $nim)
+              ->orWhereRaw('LOWER(email) = ?', [$email]);
+          })
+          ->get();
+
+        foreach ($trashedMatches as $trashed) {
+          $trashedId = (int) $trashed->id_mhs;
+          try {
+            DB::table('mahasiswa')->where('id_mhs', $trashedId)->delete();
+            $purgedNotes[] = "{$trashed->nama_mhs} (NIM {$trashed->nim})";
+          } catch (QueryException $e) {
+            $mysqlCode = (int) ($e->errorInfo[1] ?? 0);
+            // Jika terikat riwayat pengaduan/chat (FK 1451) & hanya 1 arsip cocok, timpa ulang baris tersebut
+            if ($mysqlCode === 1451 && $trashedMatches->count() === 1) {
+              $reusedId = $trashedId;
+              break;
+            }
+
+            throw new RuntimeException(
+              "Akun arsip {$trashed->nama_mhs} (NIM {$trashed->nim}) tidak dapat dihapus permanen karena masih memiliki riwayat pengaduan/chat. Silakan pulihkan akun tersebut dari Arsip Terhapus lalu ubah datanya."
+            );
+          }
+        }
+      }
+
+      if ($reusedId !== null) {
+        $updatePayload = $payload;
+        $updatePayload['deleted_at'] = null;
+        if (Schema::hasColumn('mahasiswa', 'remember_token')) {
+          $updatePayload['remember_token'] = null;
+        }
+        DB::table('mahasiswa')->where('id_mhs', $reusedId)->update($updatePayload);
+
+        return $reusedId;
+      }
+
+      return (int) DB::table('mahasiswa')->insertGetId($payload, 'id_mhs');
+    });
+
+    $note = "Menambahkan akun mahasiswa {$nama} (NIM {$nim}, Angkatan {$payload['angkatan']})";
+    if ($purgedNotes !== []) {
+      $note .= ' — otomatis menghapus permanen arsip lama: ' . implode(', ', $purgedNotes);
+    } elseif ($reusedId !== null) {
+      $note .= ' — menimpa arsip lama yang masih memiliki riwayat layanan';
+    }
 
     $this->audit->record($actor, 'mahasiswa.create', 'mahasiswa', $id, [
-      'note' => "Menambahkan akun mahasiswa {$nama} (NIM {$nim}, Angkatan {$payload['angkatan']})",
+      'note' => $note,
     ]);
 
     return $id;
@@ -312,15 +366,18 @@ class SuperAdminMahasiswaService
   // HELPER VALIDASI & ADAPTASI SKEMA MYSQL
   // =========================================================================
 
-  private function assertMahasiswaUnique(string $nim, string $email, ?int $ignoreId): void
+  private function assertMahasiswaUnique(string $nim, string $email, ?int $ignoreId, bool $ignoreTrashed = false): void
   {
+    $hasSoftDelete = Schema::hasColumn('mahasiswa', 'deleted_at');
+
     $nimMatch = DB::table('mahasiswa')
       ->where('nim', $nim)
       ->when($ignoreId !== null, fn($q) => $q->where('id_mhs', '!=', $ignoreId))
+      ->when($ignoreTrashed && $hasSoftDelete, fn($q) => $q->whereNull('deleted_at'))
       ->first();
 
     if ($nimMatch) {
-      $inTrash = Schema::hasColumn('mahasiswa', 'deleted_at') && !empty($nimMatch->deleted_at);
+      $inTrash = $hasSoftDelete && !empty($nimMatch->deleted_at);
       throw new RuntimeException(
         $inTrash
           ? "NIM {$nim} sudah terdaftar pada Arsip Terhapus ({$nimMatch->nama_mhs}). Pulihkan akun tersebut atau gunakan NIM lain."
@@ -331,10 +388,11 @@ class SuperAdminMahasiswaService
     $emailMatch = DB::table('mahasiswa')
       ->whereRaw('LOWER(email) = ?', [mb_strtolower($email)])
       ->when($ignoreId !== null, fn($q) => $q->where('id_mhs', '!=', $ignoreId))
+      ->when($ignoreTrashed && $hasSoftDelete, fn($q) => $q->whereNull('deleted_at'))
       ->first();
 
     if ($emailMatch) {
-      $inTrash = Schema::hasColumn('mahasiswa', 'deleted_at') && !empty($emailMatch->deleted_at);
+      $inTrash = $hasSoftDelete && !empty($emailMatch->deleted_at);
       throw new RuntimeException(
         $inTrash
           ? "Email {$email} sudah terdaftar pada Arsip Terhapus ({$emailMatch->nama_mhs})."
