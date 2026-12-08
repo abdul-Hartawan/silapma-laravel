@@ -6,16 +6,25 @@ use App\Models\Mahasiswa;
 use App\Services\AuthTokenService;
 use App\Services\LegacyPasswordService;
 use App\Services\TurnstileService;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
-use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Validation\Rule;
 use Illuminate\View\View;
 
 class MahasiswaAuthController extends Controller
 {
+    /**
+     * Penanda cadangan khusus bila kolom verifikasi_email di database bersifat NOT NULL.
+     */
+    private const UNVERIFIED_REG_MARKER = '999999';
+
     public function showLogin(TurnstileService $turnstile): View
     {
         return view('auth.mahasiswa-login', [
@@ -29,6 +38,10 @@ class MahasiswaAuthController extends Controller
         LegacyPasswordService $passwords,
         TurnstileService $turnstile
     ): RedirectResponse {
+        $request->merge([
+            'nim' => trim((string) $request->input('nim', '')),
+        ]);
+
         $rules = [
             'nim' => ['required', 'string', 'max:10'],
             'password' => ['required', 'string'],
@@ -68,14 +81,36 @@ class MahasiswaAuthController extends Controller
                 ]);
         }
 
-        $user = Mahasiswa::where('nim', $data['nim'])
-            ->where('status_mhs', 'aktif')
-            ->first();
+        $userQuery = Mahasiswa::where('nim', $data['nim'])
+            ->where('status_mhs', 'aktif');
 
-        if (!$user || !$passwords->verifyAndUpgrade($user, $data['password']) || $user->kode_otp) {
+        if (Schema::hasColumn('mahasiswa', 'deleted_at')) {
+            $userQuery->whereNull('deleted_at');
+        }
+
+        $user = $userQuery->first();
+
+        if (!$user || !$passwords->verifyAndUpgrade($user, $data['password'])) {
             return back()
                 ->withInput($request->only('nim', 'remember'))
                 ->withErrors(['nim' => 'NIM atau kata sandi tidak valid.']);
+        }
+
+        if (Schema::hasColumn('mahasiswa', 'is_active') && !$user->is_active) {
+            return back()
+                ->withInput($request->only('nim', 'remember'))
+                ->withErrors(['nim' => 'Akun Anda sedang dinonaktifkan oleh admin. Silakan hubungi pengelola prodi.']);
+        }
+
+        // Khusus blokir akun registrasi yang belum verifikasi OTP (tidak memengaruhi fitur Lupa Password)
+        if ($this->isRegistrationUnverified($user)) {
+            session(['pending_registration_id' => $user->getKey()]);
+
+            return back()
+                ->withInput($request->only('nim', 'remember'))
+                ->withErrors([
+                    'nim' => 'Akun Anda belum diverifikasi. Silakan masukkan kode OTP yang telah dikirim ke email Anda saat registrasi terlebih dahulu.',
+                ]);
         }
 
         // Durasi cookie remember diatur menjadi 10.080 menit pada config/auth.php.
@@ -98,12 +133,26 @@ class MahasiswaAuthController extends Controller
         AuthTokenService $tokens,
         TurnstileService $turnstile
     ): RedirectResponse {
+        $request->merge([
+            'nim' => trim((string) $request->input('nim', '')),
+            'email' => mb_strtolower(trim((string) $request->input('email', ''))),
+        ]);
+
+        $hasSoftDelete = Schema::hasColumn('mahasiswa', 'deleted_at');
+
+        $nimUniqueRule = Rule::unique('mahasiswa', 'nim');
+        $emailUniqueRule = Rule::unique('mahasiswa', 'email');
+        if ($hasSoftDelete) {
+            $nimUniqueRule->whereNull('deleted_at');
+            $emailUniqueRule->whereNull('deleted_at');
+        }
+
         $rules = [
             'nim' => [
                 'required',
                 'string',
                 'max:10',
-                'unique:mahasiswa,nim',
+                $nimUniqueRule,
             ],
             'nama_mhs' => [
                 'required',
@@ -143,7 +192,7 @@ class MahasiswaAuthController extends Controller
                 'required',
                 'email',
                 'max:100',
-                'unique:mahasiswa,email',
+                $emailUniqueRule,
             ],
             'password' => [
                 'required',
@@ -230,21 +279,92 @@ class MahasiswaAuthController extends Controller
                 ]);
         }
 
-        $user = Mahasiswa::create([
-            'nim' => $data['nim'],
-            'nama_mhs' => $data['nama_mhs'],
+        $nim = $data['nim'];
+        $email = $data['email'];
+        $verifikasiNullable = $this->isMahasiswaColumnNullable('verifikasi_email');
+        $otpNullable = $this->isMahasiswaColumnNullable('kode_otp');
+
+        $payload = [
+            'nim' => $nim,
+            'nama_mhs' => trim($data['nama_mhs']),
             'jenis_kelamin' => $data['jk'],
-            'angkatan' => $data['angkatan'],
-            'semester' => $data['semester'],
-            'kelas' => $data['kelas'],
-            'no_hp' => $data['no_hp'],
-            'alamat' => $data['alamat'],
+            'angkatan' => (int) $data['angkatan'],
+            'semester' => (int) $data['semester'],
+            'kelas' => trim($data['kelas']),
+            'no_hp' => trim($data['no_hp']),
+            'alamat' => trim($data['alamat']),
             'status_mhs' => 'aktif',
-            'email' => $data['email'],
+            'email' => $email,
             'password' => Hash::make($data['password']),
-            'verifikasi_email' => now()->toDateString(),
-            'kode_otp' => null,
-        ]);
+            // Tandai akun baru sebagai belum verifikasi OTP registrasi
+            'verifikasi_email' => $verifikasiNullable ? null : now()->toDateString(),
+            'kode_otp' => $verifikasiNullable
+                ? ($otpNullable ? null : '')
+                : self::UNVERIFIED_REG_MARKER,
+        ];
+
+        if (Schema::hasColumn('mahasiswa', 'is_active')) {
+            $payload['is_active'] = true;
+        }
+
+        $reusedId = null;
+
+        try {
+            $userId = DB::transaction(function () use ($nim, $email, $payload, $hasSoftDelete, &$reusedId): int {
+                if ($hasSoftDelete) {
+                    $trashedMatches = DB::table('mahasiswa')
+                        ->whereNotNull('deleted_at')
+                        ->where(function ($q) use ($nim, $email): void {
+                            $q->where('nim', $nim)
+                                ->orWhereRaw('LOWER(email) = ?', [$email]);
+                        })
+                        ->get();
+
+                    foreach ($trashedMatches as $trashed) {
+                        $trashedId = (int) $trashed->id_mhs;
+                        try {
+                            DB::table('mahasiswa')->where('id_mhs', $trashedId)->delete();
+                        } catch (QueryException $e) {
+                            $mysqlCode = (int) ($e->errorInfo[1] ?? 0);
+                            // Jika arsip masih punya riwayat pengaduan/chat (FK 1451), timpa ulang baris tersebut
+                            if ($mysqlCode === 1451 && $trashedMatches->count() === 1) {
+                                $reusedId = $trashedId;
+                                break;
+                            }
+
+                            throw $e;
+                        }
+                    }
+                }
+
+                if ($reusedId !== null) {
+                    $updatePayload = $payload;
+                    $updatePayload['deleted_at'] = null;
+                    if (Schema::hasColumn('mahasiswa', 'remember_token')) {
+                        $updatePayload['remember_token'] = null;
+                    }
+                    DB::table('mahasiswa')->where('id_mhs', $reusedId)->update($updatePayload);
+
+                    return $reusedId;
+                }
+
+                return (int) DB::table('mahasiswa')->insertGetId($payload, 'id_mhs');
+            });
+        } catch (QueryException $e) {
+            Log::error('Gagal menyimpan registrasi mahasiswa baru.', [
+                'nim' => $nim,
+                'email' => $email,
+                'error' => $e->getMessage(),
+            ]);
+
+            return back()
+                ->withInput($request->except('password', 'password_confirmation'))
+                ->withErrors([
+                    'nim' => 'NIM atau email masih terikat dengan arsip data layanan lama. Silakan hubungi admin prodi untuk bantuan pemulihan akun.',
+                ]);
+        }
+
+        $user = Mahasiswa::findOrFail($userId);
 
         $otp = $tokens->issue($user, 'mahasiswa', 'registration');
 
@@ -305,6 +425,12 @@ class MahasiswaAuthController extends Controller
 
     public function verify(Request $request, AuthTokenService $tokens): RedirectResponse
     {
+        if (!session()->has('pending_registration_id')) {
+            return redirect()
+                ->route('mahasiswa.login')
+                ->withErrors(['nim' => 'Sesi verifikasi OTP telah berakhir. Silakan ulangi proses verifikasi.']);
+        }
+
         $data = $request->validate(
             [
                 'otp' => ['required', 'digits:6'],
@@ -323,16 +449,22 @@ class MahasiswaAuthController extends Controller
             ]);
         }
 
+        $otpNullable = $this->isMahasiswaColumnNullable('kode_otp');
+
         $user->forceFill([
-            'kode_otp' => null,
+            'kode_otp' => $otpNullable ? null : '',
             'verifikasi_email' => now()->toDateString(),
         ])->save();
 
         session()->forget('pending_registration_id');
 
+        // Langsung login otomatis dan arahkan ke Dashboard Mahasiswa
+        Auth::guard('mahasiswa')->login($user);
+        $request->session()->regenerate();
+
         return redirect()
-            ->route('mahasiswa.login')
-            ->with('auth_success', 'Akun berhasil diverifikasi. Silakan masuk menggunakan NIM dan kata sandi Anda.');
+            ->route('mahasiswa.dashboard')
+            ->with('auth_success', 'Akun berhasil diverifikasi. Selamat datang di dashboard SILAPMA!');
     }
 
     public function logout(Request $request): RedirectResponse
@@ -342,5 +474,34 @@ class MahasiswaAuthController extends Controller
         $request->session()->regenerateToken();
 
         return redirect()->route('mahasiswa.login');
+    }
+
+    /**
+     * Mengecek apakah akun registrasi belum menyelesaikan verifikasi OTP email.
+     */
+    private function isRegistrationUnverified(Mahasiswa $user): bool
+    {
+        if ($this->isMahasiswaColumnNullable('verifikasi_email')) {
+            return $user->verifikasi_email === null;
+        }
+
+        return (string) $user->kode_otp === self::UNVERIFIED_REG_MARKER;
+    }
+
+    private function isMahasiswaColumnNullable(string $column): bool
+    {
+        $sql = match ($column) {
+            'verifikasi_email' => "SHOW COLUMNS FROM `mahasiswa` LIKE 'verifikasi_email'",
+            'kode_otp' => "SHOW COLUMNS FROM `mahasiswa` LIKE 'kode_otp'",
+            default => null,
+        };
+
+        if ($sql === null) {
+            return false;
+        }
+
+        $col = collect(DB::select($sql))->first();
+
+        return $col ? strtoupper((string) ($col->Null ?? 'YES')) === 'YES' : false;
     }
 }
