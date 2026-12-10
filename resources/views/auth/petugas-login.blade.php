@@ -17,6 +17,7 @@
             alt=""
             aria-hidden="true"
             class="pointer-events-none absolute inset-0 h-full w-full object-cover object-center"
+            loading="lazy" decoding="async" fetchpriority="low"
         >
         <div
             aria-hidden="true"
@@ -166,6 +167,9 @@
                                 data-size="flexible"
                                 data-action="petugas_login"
                                 data-refresh-expired="auto"
+                                data-retry="auto"
+                                data-retry-interval="2500"
+                                data-refresh-timeout="auto"
                             ></div>
                         </div>
                     @endif
@@ -222,6 +226,6 @@
 </div>
 
 @if ($turnstileEnabled)
-    <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+    <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer fetchpriority="high"></script>
 @endif
 @endsection

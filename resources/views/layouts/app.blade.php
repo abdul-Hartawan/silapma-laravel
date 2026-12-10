@@ -5,6 +5,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>{{ $title ?? 'SILAPMA — Sistem Layanan Pengaduan Mahasiswa' }}</title>
+    @if (config('services.turnstile.enabled') && request()->is('*login*', '*register*', '*daftar*'))
+        <link rel="dns-prefetch" href="https://challenges.cloudflare.com">
+        <link rel="preconnect" href="https://challenges.cloudflare.com" crossorigin>
+    @endif
     @vite(['resources/css/app.css', 'resources/js/app.js'])
 </head>
 <body class="min-h-screen bg-[#f4f7f5] text-gray-800 antialiased">
@@ -45,10 +49,120 @@
                 });
             };
 
-            if (document.readyState === 'loading') {
-                document.addEventListener('DOMContentLoaded', initPasswordToggles);
-            } else {
+            const initTurnstileOptimizer = () => {
+                document.querySelectorAll('.cf-turnstile').forEach((widget) => {
+                    if (widget.dataset.tsOptimized === '1') return;
+                    widget.dataset.tsOptimized = '1';
+
+                    // Percepat interval retry bawaan Turnstile (dari 8 dtk -> 2,5 dtk)
+                    if (!widget.hasAttribute('data-retry')) {
+                        widget.setAttribute('data-retry', 'auto');
+                    }
+                    if (!widget.hasAttribute('data-retry-interval')) {
+                        widget.setAttribute('data-retry-interval', '2500');
+                    }
+                    if (!widget.hasAttribute('data-refresh-timeout')) {
+                        widget.setAttribute('data-refresh-timeout', 'auto');
+                    }
+
+                    const statusBox = document.createElement('div');
+                    statusBox.className = 'mt-1.5 flex items-center justify-between gap-2 text-xs text-gray-500';
+                    widget.insertAdjacentElement('afterend', statusBox);
+
+                    const hasToken = () => {
+                        const input = widget.querySelector('input[name="cf-turnstile-response"]');
+                        return Boolean(input && input.value && input.value.trim().length > 0);
+                    };
+
+                    const hasIframe = () => Boolean(widget.querySelector('iframe'));
+
+                    const setLoadingState = () => {
+                        statusBox.style.display = 'flex';
+                        statusBox.innerHTML = '<span class="inline-flex items-center gap-1.5 text-gray-400"><span class="inline-block h-3 w-3 animate-spin rounded-full border-2 border-gray-300 border-t-[#1a6b3c]"></span>Memuat verifikasi keamanan...</span>';
+                    };
+
+                    const showRetryHint = () => {
+                        if (hasToken()) {
+                            statusBox.style.display = 'none';
+                            return;
+                        }
+                        statusBox.style.display = 'flex';
+                        statusBox.innerHTML = '<span class="text-amber-700">Koneksi lambat? Verifikasi belum selesai.</span><button type="button" data-ts-retry class="shrink-0 font-semibold text-[#1a6b3c] underline hover:text-[#0f3d23]">Muat ulang</button>';
+                        const btn = statusBox.querySelector('[data-ts-retry]');
+                        if (btn) {
+                            btn.addEventListener('click', reloadWidget);
+                        }
+                    };
+
+                    let slowTimer = null;
+                    const armSlowTimer = () => {
+                        if (slowTimer) clearTimeout(slowTimer);
+                        slowTimer = setTimeout(showRetryHint, 10000);
+                    };
+
+                    const reloadWidget = () => {
+                        setLoadingState();
+                        armSlowTimer();
+
+                        if (window.turnstile) {
+                            try {
+                                if (hasIframe()) {
+                                    window.turnstile.reset(widget);
+                                } else {
+                                    window.turnstile.render(widget, {
+                                        sitekey: widget.dataset.sitekey,
+                                        theme: widget.dataset.theme || 'light',
+                                        language: widget.dataset.language || 'id',
+                                        size: widget.dataset.size || 'flexible',
+                                        action: widget.dataset.action || undefined,
+                                        retry: 'auto',
+                                        'retry-interval': 2500,
+                                        'refresh-expired': widget.dataset.refreshExpired || 'auto',
+                                        'refresh-timeout': 'auto',
+                                    });
+                                }
+                                return;
+                            } catch (e) {
+                                // Jatuh ke muat ulang skrip di bawah
+                            }
+                        }
+
+                        widget.innerHTML = '';
+                        const script = document.createElement('script');
+                        script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?retry=' + Date.now();
+                        script.async = true;
+                        document.head.appendChild(script);
+                    };
+
+                    if (!hasIframe()) {
+                        setLoadingState();
+                    } else {
+                        statusBox.style.display = 'none';
+                    }
+
+                    armSlowTimer();
+
+                    const poll = setInterval(() => {
+                        if (hasToken()) {
+                            statusBox.style.display = 'none';
+                            if (slowTimer) clearTimeout(slowTimer);
+                            clearInterval(poll);
+                        } else if (hasIframe() && !statusBox.querySelector('[data-ts-retry]')) {
+                            statusBox.style.display = 'none';
+                        }
+                    }, 700);
+                });
+            };
+
+            const boot = () => {
                 initPasswordToggles();
+                initTurnstileOptimizer();
+            };
+
+            if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', boot);
+            } else {
+                boot();
             }
         })();
     </script>

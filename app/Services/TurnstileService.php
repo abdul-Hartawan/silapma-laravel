@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
@@ -47,13 +48,30 @@ class TurnstileService
     try {
       $response = Http::asForm()
         ->acceptJson()
-        ->timeout(8)
+        ->withOptions([
+          'force_ip_resolve' => 'v4',
+          'version' => '1.1',
+          'decode_content' => true,
+        ])
+        ->withHeaders([
+          'Accept-Encoding' => 'gzip',
+          'Expect' => '',
+        ])
+        ->connectTimeout(4)
+        ->timeout(6)
+        ->retry(
+          2,
+          250,
+          static fn(Throwable $exception): bool => $exception instanceof ConnectionException,
+          false
+        )
         ->post((string) config('services.turnstile.verify_url'), $payload);
 
       if (!$response->successful()) {
         Log::warning('Cloudflare Turnstile mengembalikan status HTTP non-2xx.', [
           'status' => $response->status(),
         ]);
+
         return false;
       }
 
@@ -63,6 +81,7 @@ class TurnstileService
         Log::info('Verifikasi Cloudflare Turnstile ditolak.', [
           'error_codes' => $body['error-codes'] ?? [],
         ]);
+
         return false;
       }
 
@@ -73,6 +92,7 @@ class TurnstileService
           'expected' => $expectedAction,
           'actual' => $returnedAction,
         ]);
+
         return false;
       }
 
@@ -81,6 +101,7 @@ class TurnstileService
       Log::error('Gagal menghubungi endpoint Cloudflare Turnstile.', [
         'message' => $exception->getMessage(),
       ]);
+
       return false;
     }
   }
