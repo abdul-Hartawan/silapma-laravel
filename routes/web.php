@@ -39,6 +39,9 @@ Route::prefix('mahasiswa')->name('mahasiswa.')->group(function (): void {
         Route::post('/register', [MahasiswaAuthController::class, 'register'])->name('register.store');
         Route::get('/verify', [MahasiswaAuthController::class, 'showVerify'])->name('verify.show');
         Route::post('/verify', [MahasiswaAuthController::class, 'verify'])->name('verify');
+        Route::post('/verifikasi-otp/kirim-ulang', [MahasiswaAuthController::class, 'resendOtp'])
+            ->middleware('throttle:3,5')
+            ->name('verify.resend');
         Route::get('/forgot-password', [PasswordResetController::class, 'showRequest'])->name('password.request');
         Route::post('/forgot-password', [PasswordResetController::class, 'sendOtp'])->name('password.email');
 

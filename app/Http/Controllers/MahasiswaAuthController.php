@@ -10,6 +10,7 @@ use Illuminate\Database\QueryException;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
@@ -24,6 +25,7 @@ class MahasiswaAuthController extends Controller
      * Penanda cadangan khusus bila kolom verifikasi_email di database bersifat NOT NULL.
      */
     private const UNVERIFIED_REG_MARKER = '999999';
+    private const RESEND_COOLDOWN_SECONDS = 60;
 
     public function showLogin(TurnstileService $turnstile): View
     {
@@ -104,7 +106,12 @@ class MahasiswaAuthController extends Controller
 
         // Khusus blokir akun registrasi yang belum verifikasi OTP (tidak memengaruhi fitur Lupa Password)
         if ($this->isRegistrationUnverified($user)) {
-            session(['pending_registration_id' => $user->getKey()]);
+            $availableAt = now()->addSeconds(self::RESEND_COOLDOWN_SECONDS)->timestamp;
+            Cache::put($this->resendCooldownCacheKey((int) $user->getKey()), $availableAt, now()->addSeconds(self::RESEND_COOLDOWN_SECONDS));
+
+            session([
+                'pending_registration_id' => $user->getKey(),
+            ]);
 
             return back()
                 ->withInput($request->only('nim', 'remember'))
@@ -383,11 +390,15 @@ class MahasiswaAuthController extends Controller
     private function sendOtpEmail(Mahasiswa $user, string $otp, string $purpose): void
     {
         $isRegistration = $purpose === 'registration';
-        $recipientEmail = $user->email;
-        $recipientName = $user->nama_mhs;
+        $recipientEmail = trim((string) $user->email);
+        $recipientName = trim((string) $user->nama_mhs);
+        $timeWib = now()->timezone('Asia/Jakarta')->format('H:i') . ' WIB';
+
+        // Penanda waktu WIB mencegah Gmail menganggap kirim ulang sebagai duplikat/spam
         $subject = $isRegistration
-            ? 'Kode Verifikasi Pendaftaran SILAPMA'
-            : 'Kode Pemulihan Akun SILAPMA';
+            ? "Kode Verifikasi Pendaftaran SILAPMA ({$timeWib})"
+            : "Kode Pemulihan Akun SILAPMA ({$timeWib})";
+
         $heading = $isRegistration ? 'Verifikasi akun mahasiswa' : 'Verifikasi reset password';
         $intro = $isRegistration
             ? 'Gunakan kode OTP berikut untuk menyelesaikan verifikasi akun SILAPMA Anda.'
@@ -405,8 +416,16 @@ class MahasiswaAuthController extends Controller
                         'otp' => $otp,
                         'expiresIn' => 10,
                     ],
-                    function ($message) use ($recipientEmail, $subject): void {
-                        $message->to($recipientEmail)->subject($subject);
+                    function ($message) use ($recipientEmail, $recipientName, $subject): void {
+                        $message->to($recipientEmail, $recipientName)->subject($subject);
+
+                        $fromAddress = (string) config('mail.from.address', '');
+                        if (filled($fromAddress)) {
+                            $message->replyTo(
+                                $fromAddress,
+                                (string) config('mail.from.name', 'SILAPMA Prodi SI UINSU')
+                            );
+                        }
                     }
                 );
             } catch (\Throwable $e) {
@@ -418,10 +437,78 @@ class MahasiswaAuthController extends Controller
         });
     }
 
-    public function showVerify(): View
+    public function showVerify(): View|RedirectResponse
     {
-        abort_unless(session()->has('pending_registration_id'), 404);
-        return view('auth.verify-otp');
+        $pendingId = session('pending_registration_id');
+        if (!$pendingId) {
+            return redirect()
+                ->route('mahasiswa.login')
+                ->withErrors(['nim' => 'Sesi verifikasi tidak ditemukan. Silakan masuk atau daftar kembali.']);
+        }
+
+        $user = Mahasiswa::find($pendingId);
+        if (!$user) {
+            session()->forget('pending_registration_id');
+
+            return redirect()
+                ->route('mahasiswa.login')
+                ->withErrors(['nim' => 'Data pendaftaran tidak ditemukan. Silakan daftar kembali.']);
+        }
+
+        $availableAt = (int) Cache::get($this->resendCooldownCacheKey((int) $user->getKey()), 0);
+        $cooldownRemaining = max(0, $availableAt - now()->timestamp);
+
+        return view('auth.verify-otp', [
+            'maskedEmail' => $this->maskEmail((string) $user->email),
+            'resendCooldown' => $cooldownRemaining,
+        ]);
+    }
+
+    public function resendOtp(Request $request, AuthTokenService $tokens): RedirectResponse
+    {
+        $pendingId = session('pending_registration_id');
+        if (!$pendingId) {
+            return redirect()
+                ->route('mahasiswa.login')
+                ->withErrors(['nim' => 'Sesi verifikasi OTP telah berakhir. Silakan masuk kembali untuk memverifikasi akun.']);
+        }
+
+        $user = Mahasiswa::find($pendingId);
+        if (!$user) {
+            session()->forget('pending_registration_id');
+
+            return redirect()
+                ->route('mahasiswa.login')
+                ->withErrors(['nim' => 'Data akun tidak ditemukan. Silakan daftar ulang.']);
+        }
+
+        if (!$this->isRegistrationUnverified($user)) {
+            session()->forget('pending_registration_id');
+
+            return redirect()
+                ->route('mahasiswa.login')
+                ->with('auth_success', 'Akun Anda sudah terverifikasi. Silakan masuk menggunakan NIM dan kata sandi Anda.');
+        }
+
+        $cacheKey = $this->resendCooldownCacheKey((int) $user->getKey());
+        $availableAt = (int) Cache::get($cacheKey, 0);
+        $remaining = $availableAt - now()->timestamp;
+
+        if ($remaining > 0) {
+            return back()->withErrors([
+                'otp' => "Mohon tunggu {$remaining} detik sebelum meminta kode OTP baru.",
+            ]);
+        }
+
+        $nextAvailableAt = now()->addSeconds(self::RESEND_COOLDOWN_SECONDS)->timestamp;
+        Cache::put($cacheKey, $nextAvailableAt, now()->addSeconds(self::RESEND_COOLDOWN_SECONDS));
+
+        $otp = $tokens->issue($user, 'mahasiswa', 'registration');
+        $this->sendOtpEmail($user, $otp, 'registration');
+
+        return redirect()
+            ->route('mahasiswa.verify.show')
+            ->with('auth_success', 'Kode OTP baru telah dikirim ke ' . $this->maskEmail((string) $user->email) . '. Silakan periksa kotak masuk Anda.');
     }
 
     public function verify(Request $request, AuthTokenService $tokens): RedirectResponse
@@ -457,6 +544,7 @@ class MahasiswaAuthController extends Controller
             'verifikasi_email' => now()->toDateString(),
         ])->save();
 
+        Cache::forget($this->resendCooldownCacheKey((int) $user->getKey()));
         session()->forget('pending_registration_id');
 
         // Langsung login otomatis dan arahkan ke Dashboard Mahasiswa
@@ -466,6 +554,24 @@ class MahasiswaAuthController extends Controller
         return redirect()
             ->route('mahasiswa.dashboard')
             ->with('auth_success', 'Akun berhasil diverifikasi. Selamat datang di dashboard SILAPMA!');
+    }
+
+    private function resendCooldownCacheKey(int $userId): string
+    {
+        return "silapma_otp_resend_cd:mhs:{$userId}";
+    }
+
+    private function maskEmail(string $email): string
+    {
+        $parts = explode('@', trim($email));
+        if (count($parts) !== 2) {
+            return $email;
+        }
+
+        [$local, $domain] = $parts;
+        $visible = mb_substr($local, 0, min(2, mb_strlen($local)));
+
+        return $visible . str_repeat('*', max(3, mb_strlen($local) - mb_strlen($visible))) . '@' . $domain;
     }
 
     public function logout(Request $request): RedirectResponse

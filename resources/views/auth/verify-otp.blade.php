@@ -63,7 +63,12 @@
                         Masukkan Kode OTP
                     </h1>
                     <p class="mt-2 text-sm leading-relaxed text-gray-500">
-                        Kami telah mengirimkan 6 digit kode verifikasi ke alamat email yang Anda daftarkan.
+                        Kami telah mengirimkan 6 digit kode verifikasi ke alamat email
+                        @if (!empty($maskedEmail))
+                            <strong class="font-semibold text-gray-700">{{ $maskedEmail }}</strong>.
+                        @else
+                            yang Anda daftarkan.
+                        @endif
                     </p>
                 </header>
 
@@ -121,9 +126,44 @@
                     </button>
                 </form>
 
-                <p class="mt-5 text-center text-xs leading-relaxed text-gray-400">
-                    Belum menerima email? Periksa folder <span class="font-medium text-gray-500">Spam</span> atau <span class="font-medium text-gray-500">Promosi</span> Anda.
-                </p>
+                {{-- Form Kirim Ulang OTP dengan Cooldown 60 Detik --}}
+                <div
+                    x-data="otpResendBox(@js($resendCooldown ?? 0))"
+                    class="mt-5 rounded-xl border border-gray-100 bg-[#f8faf9] px-4 py-3.5 text-center"
+                >
+                    <p class="text-xs text-gray-500">
+                        Kode belum masuk atau sudah kedaluwarsa?
+                    </p>
+
+                    <form
+                        method="POST"
+                        action="{{ route('mahasiswa.verify.resend') }}"
+                        @submit="handleResend($event)"
+                        class="mt-2.5"
+                    >
+                        @csrf
+                        <button
+                            type="submit"
+                            :disabled="remaining > 0 || sending"
+                            class="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#c3e6d1] bg-white px-3.5 py-2 text-xs font-semibold text-[#1a6b3c] transition hover:border-[#1a6b3c] hover:bg-[#e8f5ee] disabled:cursor-not-allowed disabled:border-gray-200 disabled:bg-gray-100 disabled:text-gray-400"
+                        >
+                            <svg x-show="!sending" class="h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
+                                <path stroke-linecap="round" stroke-linejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99" />
+                            </svg>
+                            <svg x-show="sending" x-cloak class="h-3.5 w-3.5 shrink-0 animate-spin" fill="none" viewBox="0 0 24 24" aria-hidden="true">
+                                <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3"></circle>
+                                <path class="opacity-85" fill="currentColor" d="M4 12a8 8 0 0 1 8-8v3a5 5 0 0 0-5 5H4Z"></path>
+                            </svg>
+                            <span x-show="sending" x-cloak>Mengirim OTP baru...</span>
+                            <span x-show="!sending && remaining > 0" x-cloak x-text="'Kirim ulang OTP dalam ' + remaining + ' dtk'"></span>
+                            <span x-show="!sending && remaining === 0">Kirim Ulang Kode OTP</span>
+                        </button>
+                    </form>
+
+                    <p class="mt-2.5 text-[11px] leading-relaxed text-gray-400">
+                        Periksa juga tab <span class="font-medium text-gray-500">Utama</span>, <span class="font-medium text-gray-500">Update</span>, atau <span class="font-medium text-gray-500">Spam</span> bila email belum terlihat.
+                    </p>
+                </div>
 
                 <div class="mt-6 border-t border-gray-100 pt-5 text-center text-sm text-gray-500">
                     Email salah atau ingin kembali?
@@ -204,6 +244,37 @@
                     return;
                 }
                 this.submitting = true;
+            },
+        };
+    }
+
+    function otpResendBox(initialSeconds) {
+        return {
+            remaining: Math.max(0, Number(initialSeconds) || 0),
+            sending: false,
+            timer: null,
+            init() {
+                if (this.remaining > 0) {
+                    this.startTimer();
+                }
+            },
+            startTimer() {
+                if (this.timer) clearInterval(this.timer);
+                this.timer = setInterval(() => {
+                    if (this.remaining > 0) {
+                        this.remaining--;
+                    } else {
+                        clearInterval(this.timer);
+                        this.timer = null;
+                    }
+                }, 1000);
+            },
+            handleResend(event) {
+                if (this.remaining > 0 || this.sending) {
+                    event.preventDefault();
+                    return;
+                }
+                this.sending = true;
             },
         };
     }
